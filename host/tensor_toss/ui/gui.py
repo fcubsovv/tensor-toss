@@ -7,7 +7,7 @@ import tkinter as tk
 
 from ..device import bmi160, protocol
 from ..model.attitude import AttitudeEstimator
-from ..model.math3d import quat_to_euler_deg
+from ..model.math3d import Quat, Vec3
 from .frame_average import FrameAverage
 from .stream import stream_worker
 from .viewer3d import Viewer3D
@@ -91,7 +91,7 @@ class App:
         ok = est.calibrate_body_flat() if body_flat else est.calibrate()
         if ok:
             self.acc_accum[self.sensor].reset()
-            self.display_acc[self.sensor] = (0.0, 0.0, 0.0)
+            self.display_acc[self.sensor] = Vec3(0.0, 0.0, 0.0)
             if body_flat:
                 self.status_var.set(
                     f"S{self.sensor}: calibrated (body flat on table)"
@@ -124,7 +124,7 @@ class App:
             "  " + _vec(est.gyro_body),
         ]
         if est.calibrated:
-            roll, pitch, yaw = quat_to_euler_deg(q)
+            roll, pitch, yaw = q.to_euler_deg()
             lines += [
                 "",
                 "linear acc world (frame avg)",
@@ -157,7 +157,7 @@ class App:
                 ]
                 self.acc_accum = [FrameAverage() for _ in range(info.sensor_count)]
                 self.display_acc = [
-                    (0.0, 0.0, 0.0) for _ in range(info.sensor_count)
+                    Vec3(0.0, 0.0, 0.0) for _ in range(info.sensor_count)
                 ]
                 for i, rb in enumerate(self.radio_buttons):
                     rb.configure(
@@ -200,7 +200,7 @@ class App:
             self.viewer.render(est.q_body, acc)
             self.info_var.set(self._format_info(est, acc))
         else:
-            self.viewer.render((1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+            self.viewer.render(Quat.identity(), Vec3(0.0, 0.0, 0.0))
         if not done:
             self.root.after(30, self._pump)
 

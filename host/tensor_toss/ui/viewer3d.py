@@ -7,12 +7,14 @@ linear acceleration vector. No serial or filtering logic lives here.
 import math
 import tkinter as tk
 
-from ..model.math3d import cross, dot, norm, normalize, quat_rotate
+from ..model.math3d import Quat, Vec3
 
 _HX, _HY, _HZ = 0.035, 0.022, 0.005
 _VERTS = (
-    (-_HX, -_HY, -_HZ), (_HX, -_HY, -_HZ), (_HX, _HY, -_HZ), (-_HX, _HY, -_HZ),
-    (-_HX, -_HY, _HZ), (_HX, -_HY, _HZ), (_HX, _HY, _HZ), (-_HX, _HY, _HZ),
+    Vec3(-_HX, -_HY, -_HZ), Vec3(_HX, -_HY, -_HZ),
+    Vec3(_HX, _HY, -_HZ), Vec3(-_HX, _HY, -_HZ),
+    Vec3(-_HX, -_HY, _HZ), Vec3(_HX, -_HY, _HZ),
+    Vec3(_HX, _HY, _HZ), Vec3(-_HX, _HY, _HZ),
 )
 _FACES = (
     ((4, 5, 6, 7), "#2a9d8f"),  # +z
@@ -27,6 +29,7 @@ _FACES = (
 _ACCEL_SCALE = 0.01
 _BASE_RADIUS = 0.18
 _FLOOR_Z = -0.06
+_WORLD_Z = Vec3(0.0, 0.0, 1.0)
 
 
 class Viewer3D(tk.Canvas):
@@ -56,17 +59,17 @@ class Viewer3D(tk.Canvas):
 
     def _camera_basis(self):
         az, el = self.azimuth, self.elevation
-        cam = (
+        cam = Vec3(
             math.cos(el) * math.cos(az),
             math.cos(el) * math.sin(az),
             math.sin(el),
         )
-        forward = (-cam[0], -cam[1], -cam[2])
-        right = normalize(cross(forward, (0.0, 0.0, 1.0)))
-        up = cross(right, forward)
+        forward = -cam
+        right = forward.cross(_WORLD_Z).normalized()
+        up = right.cross(forward)
         return right, up, forward
 
-    def render(self, q, linear_acc):
+    def render(self, q: Quat, linear_acc: Vec3):
         width = self.winfo_width()
         height = self.winfo_height()
         if width <= 1:
@@ -75,18 +78,18 @@ class Viewer3D(tk.Canvas):
             height = 600
 
         self.delete("all")
-        acc_len = norm(linear_acc) * _ACCEL_SCALE
+        acc_len = abs(linear_acc) * _ACCEL_SCALE
         radius = max(_BASE_RADIUS, acc_len * 1.25 + 0.03)
         scale = min(width, height) * 0.42 / radius
         cx = width * 0.5
         cy = height * 0.52
         right, up, forward = self._camera_basis()
 
-        def project(p):
+        def project(p: Vec3):
             return (
-                cx + scale * dot(p, right),
-                cy - scale * dot(p, up),
-                dot(p, forward),
+                cx + scale * p.dot(right),
+                cy - scale * p.dot(up),
+                p.dot(forward),
             )
 
         def arrow(p0, p1, color, width=2, dash=None):
@@ -100,21 +103,21 @@ class Viewer3D(tk.Canvas):
         for i in range(-2, 3):
             t = extent * i / 2.0
             for a, b in (
-                ((t, -extent, _FLOOR_Z), (t, extent, _FLOOR_Z)),
-                ((-extent, t, _FLOOR_Z), (extent, t, _FLOOR_Z)),
+                (Vec3(t, -extent, _FLOOR_Z), Vec3(t, extent, _FLOOR_Z)),
+                (Vec3(-extent, t, _FLOOR_Z), Vec3(extent, t, _FLOOR_Z)),
             ):
                 pa, pb = project(a), project(b)
                 self.create_line(pa[0], pa[1], pb[0], pb[1],
                                  fill="#1c2a33", width=1)
 
-        origin = project((0.0, 0.0, 0.0))
+        origin = project(Vec3(0.0, 0.0, 0.0))
 
         # Fixed world axes.
         axis_len = radius * 0.35
         for vec, color, label in (
-            ((axis_len, 0.0, 0.0), "#6b4a4a", "X"),
-            ((0.0, axis_len, 0.0), "#4a6b4f", "Y"),
-            ((0.0, 0.0, axis_len), "#4a5470", "Z"),
+            (Vec3(axis_len, 0.0, 0.0), "#6b4a4a", "X"),
+            (Vec3(0.0, axis_len, 0.0), "#4a6b4f", "Y"),
+            (Vec3(0.0, 0.0, axis_len), "#4a5470", "Z"),
         ):
             p = project(vec)
             self.create_line(origin[0], origin[1], p[0], p[1],
@@ -124,13 +127,13 @@ class Viewer3D(tk.Canvas):
 
         # Gravity points down (-Z).
         g_len = radius * 0.45
-        g_tip = project((0.0, 0.0, -g_len))
+        g_tip = project(Vec3(0.0, 0.0, -g_len))
         arrow(origin, g_tip, "#8b98a5", width=1, dash=(4, 4))
         self.create_text(g_tip[0], g_tip[1] + 8, text="g", fill="#8b98a5",
                          font=("Helvetica", 9))
 
         # Board faces, painter-sorted back to front.
-        world_verts = [quat_rotate(q, v) for v in _VERTS]
+        world_verts = [q.rotate(v) for v in _VERTS]
         projected = [project(v) for v in world_verts]
         faces = sorted(
             (
@@ -147,11 +150,11 @@ class Viewer3D(tk.Canvas):
 
         # Board body axes.
         for vec, color, label in (
-            ((0.075, 0.0, 0.0), "#ff4d4d", "x"),
-            ((0.0, 0.075, 0.0), "#4dff88", "y"),
-            ((0.0, 0.0, 0.055), "#4da6ff", "z"),
+            (Vec3(0.075, 0.0, 0.0), "#ff4d4d", "x"),
+            (Vec3(0.0, 0.075, 0.0), "#4dff88", "y"),
+            (Vec3(0.0, 0.0, 0.055), "#4da6ff", "z"),
         ):
-            p = project(quat_rotate(q, vec))
+            p = project(q.rotate(vec))
             self.create_line(origin[0], origin[1], p[0], p[1],
                              fill=color, width=2)
             self.create_text(p[0], p[1], text=label, fill=color,
@@ -159,7 +162,7 @@ class Viewer3D(tk.Canvas):
 
         # Linear acceleration vector in the world frame.
         if acc_len > 1e-9:
-            a_vec = tuple(x * _ACCEL_SCALE for x in linear_acc)
+            a_vec = linear_acc * _ACCEL_SCALE
             a_tip = project(a_vec)
             arrow(origin, a_tip, "#ffb347", width=3)
             self.create_text(a_tip[0], a_tip[1], text="a", fill="#ffb347",

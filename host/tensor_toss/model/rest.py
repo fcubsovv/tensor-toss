@@ -3,7 +3,7 @@
 import math
 from collections import deque
 
-from .math3d import Vec3, norm, sub
+from .math3d import Vec3
 from .noise import G0, REST_GYRO_MAX_RAD_S, NoiseLimits
 
 WINDOW_S = 0.5
@@ -40,7 +40,7 @@ class SampleWindow:
     def add(self, acc: Vec3, gyro: Vec3) -> None:
         if len(self._items) == self.maxlen:
             self._accumulate(self._items.popleft(), -1.0)
-        item = (acc[0], acc[1], acc[2], gyro[0], gyro[1], gyro[2])
+        item = (acc.x, acc.y, acc.z, gyro.x, gyro.y, gyro.z)
         self._items.append(item)
         self._accumulate(item, 1.0)
 
@@ -54,11 +54,19 @@ class SampleWindow:
 
     def mean_acc(self) -> Vec3:
         n = len(self._items)
-        return tuple(s / n for s in self._sum_a)
+        return Vec3(
+            self._sum_a[0] / n,
+            self._sum_a[1] / n,
+            self._sum_a[2] / n,
+        )
 
     def mean_gyro(self) -> Vec3:
         n = len(self._items)
-        return tuple(s / n for s in self._sum_g)
+        return Vec3(
+            self._sum_g[0] / n,
+            self._sum_g[1] / n,
+            self._sum_g[2] / n,
+        )
 
     def _max_std(self, sums, sumsq) -> float:
         n = len(self._items)
@@ -116,8 +124,7 @@ class RestDetector:
         w = self._window
         if not w.full or not self.steady:
             return False
-        gyro_delta = sub(w.mean_gyro(), gyro_bias)
-        if norm(gyro_delta) > REST_GYRO_MAX_RAD_S:
+        if abs(w.mean_gyro() - gyro_bias) > REST_GYRO_MAX_RAD_S:
             return False
-        a = sub(w.mean_acc(), acc_bias)
-        return abs(norm(a) - G0) <= self._limits.acc_gate
+        a = w.mean_acc() - acc_bias
+        return abs(abs(a) - G0) <= self._limits.acc_gate

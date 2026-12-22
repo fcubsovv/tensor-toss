@@ -11,23 +11,11 @@ are in rest.py; calibration state and procedures are in calibration.py.
 """
 
 from .calibration import Calibration
-from .math3d import (
-    Quat,
-    Vec3,
-    add,
-    cross,
-    norm,
-    normalize,
-    quat_conj,
-    quat_integrate,
-    quat_rotate,
-    scale,
-    sub,
-)
+from .math3d import Quat, Vec3
 from .noise import G0, KI, KP, limits_for_odr
 from .rest import MAX_GAP_S, RestDetector
 
-_WORLD_UP = (0.0, 0.0, 1.0)
+_WORLD_UP = Vec3(0.0, 0.0, 1.0)
 
 
 class MahonyFilter:
@@ -45,11 +33,11 @@ class MahonyFilter:
 
     def gravity_error(self, q: Quat, acc: Vec3) -> Vec3:
         """Tilt innovation e = v_meas x v_est (zero outside the gate)."""
-        if abs(norm(acc) - G0) > self.acc_gate:
-            return (0.0, 0.0, 0.0)
-        v_meas = normalize(acc)
-        v_est = quat_rotate(quat_conj(q), _WORLD_UP)
-        return cross(v_meas, v_est)
+        if abs(abs(acc) - G0) > self.acc_gate:
+            return Vec3(0.0, 0.0, 0.0)
+        v_meas = acc.normalized()
+        v_est = q.conjugate().rotate(_WORLD_UP)
+        return v_meas.cross(v_est)
 
     def update(
         self,
@@ -61,14 +49,14 @@ class MahonyFilter:
     ) -> tuple[Quat, Vec3]:
         """Return (q_new, gyro_bias_new) for bias-corrected acc and gyro."""
         e = self.gravity_error(q, acc)
-        bias = sub(gyro_bias, scale(e, self._ki * dt))
-        omega = add(sub(gyro, bias), scale(e, self._kp))
-        return quat_integrate(q, omega, dt), bias
+        bias = gyro_bias - e * (self._ki * dt)
+        omega = gyro - bias + e * self._kp
+        return q.integrate(omega, dt), bias
 
 
 def linear_acceleration_world(q: Quat, acc_corrected: Vec3) -> Vec3:
     """World-frame linear acceleration: R(q) * (a - acc_bias) - g * e_z."""
-    return sub(quat_rotate(q, acc_corrected), scale(_WORLD_UP, G0))
+    return q.rotate(acc_corrected) - _WORLD_UP * G0
 
 
 class AttitudeEstimator:
@@ -81,10 +69,10 @@ class AttitudeEstimator:
         self._calibration = Calibration()
 
         self.acc_gate = limits.acc_gate
-        self.q: Quat = (1.0, 0.0, 0.0, 0.0)
-        self.acc_body: Vec3 = (0.0, 0.0, 0.0)
-        self.gyro_body: Vec3 = (0.0, 0.0, 0.0)
-        self.linear_acc_world: Vec3 = (0.0, 0.0, 0.0)
+        self.q: Quat = Quat.identity()
+        self.acc_body: Vec3 = Vec3(0.0, 0.0, 0.0)
+        self.gyro_body: Vec3 = Vec3(0.0, 0.0, 0.0)
+        self.linear_acc_world: Vec3 = Vec3(0.0, 0.0, 0.0)
         self._prev_t_us: int | None = None
 
     @property
@@ -137,7 +125,7 @@ class AttitudeEstimator:
         if q is None:
             return False
         self.q = q
-        self.linear_acc_world = (0.0, 0.0, 0.0)
+        self.linear_acc_world = Vec3(0.0, 0.0, 0.0)
         return True
 
     def calibrate_body_flat(self) -> bool:
@@ -150,6 +138,8 @@ class AttitudeEstimator:
     def update(self, t_us, acc, gyro) -> None:
         if acc is None or gyro is None:
             return
+        acc = acc if isinstance(acc, Vec3) else Vec3(*acc)
+        gyro = gyro if isinstance(gyro, Vec3) else Vec3(*gyro)
         self.acc_body = acc
         self.gyro_body = gyro
 
@@ -169,7 +159,7 @@ class AttitudeEstimator:
         if self.is_resting:
             self._calibration.update_gyro_bias(self._rest.mean_gyro, dt)
 
-        acc_corrected = sub(acc, self._calibration.acc_bias)
+        acc_corrected = acc - self._calibration.acc_bias
         self.q, self._calibration.gyro_bias = self._filter.update(
             self.q,
             self._calibration.gyro_bias,
