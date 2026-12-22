@@ -64,12 +64,13 @@ void setup() {
   Serial.setTxBufferSize(config::kSerialTxBuffer);
   Serial.begin(config::kSerialBaud);
 
-  if (!recorder.begin(RecorderConfig{})) {
-    Serial.println("ERR init failed");
-    while (true) delay(1000);
+  if (recorder.begin(RecorderConfig{})) {
+    Serial.print("# ready: ");
+    Serial.println(formatSensorConfig(recorder.config()));
+  } else {
+    // Keep the control loop alive so USB/WiFi monitor and reboot still work.
+    Serial.println("# not ready: sensor init failed (recording disabled)");
   }
-  Serial.print("# ready: ");
-  Serial.println(formatSensorConfig(recorder.config()));
 
   if (!wifi.begin(config::kWifiSsid, config::kWifiPassword,
                   config::kWifiPort, config::kWifiReconnectIntervalMs)) {

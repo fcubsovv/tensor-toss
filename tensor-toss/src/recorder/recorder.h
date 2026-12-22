@@ -24,6 +24,7 @@ public:
   void stop();
 
   bool isRecording() const { return recording_; }
+  bool isReady() const { return begun_; }
   const SensorConfig& config() const { return cfg_.sensor; }
   int8_t  failedSensor() const { return failedSensor_; }
   uint8_t failedChipId() const { return failedChipId_; }

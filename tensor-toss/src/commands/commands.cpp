@@ -11,7 +11,12 @@ void replyConfig(Recorder& recorder, Print& out) {
   out.print("OK ");
   out.print(formatSensorConfig(recorder.config()));
   out.print(" recording=");
-  out.println(recorder.isRecording() ? 1 : 0);
+  out.print(recorder.isRecording() ? 1 : 0);
+  if (!recorder.isReady()) {
+    out.print(" ready=0 failed_sensor=");
+    out.print(recorder.failedSensor());
+  }
+  out.println();
 }
 
 void replyError(Print& out, const char* what) {
@@ -19,11 +24,15 @@ void replyError(Print& out, const char* what) {
   out.println(what);
 }
 
-void replyConfigError(Recorder& recorder, Print& out) {
+void replySensorError(Recorder& recorder, Print& out, const char* what) {
   const int8_t s = recorder.failedSensor();
-  const int8_t cs = (s >= 0 && s < config::kSensorCount) ? config::kCsPins[s] : -1;
-  out.printf("ERR sensor %d (cs=%d, chip_id=0x%02X) config failed\n",
-             s, cs, recorder.failedChipId());
+  if (s < 0 || s >= config::kSensorCount) {
+    replyError(out, what);
+    return;
+  }
+  const int8_t cs = config::kCsPins[s];
+  out.printf("ERR sensor %d (cs=%d, chip_id=0x%02X) %s\n",
+             s, cs, recorder.failedChipId(), what);
 }
 
 bool parseSet(char* args, SensorConfig& cfg) {
@@ -68,6 +77,8 @@ bool handleCommand(char* line, Recorder& recorder, PacketSink* sink, Print& out)
   if (strcmp(line, "start") == 0) {
     if (recorder.isRecording()) {
       replyError(out, "busy");
+    } else if (!recorder.isReady()) {
+      replySensorError(recorder, out, "init failed");
     } else if (!recorder.start(sink)) {
       replyError(out, "start failed");
     }
@@ -85,13 +96,17 @@ bool handleCommand(char* line, Recorder& recorder, PacketSink* sink, Print& out)
       replyError(out, "busy");
       return false;
     }
+    if (!recorder.isReady()) {
+      replySensorError(recorder, out, "init failed");
+      return false;
+    }
     SensorConfig next = recorder.config();
     if (!parseSet(line + 3, next)) {
       replyError(out, "bad config");
       return false;
     }
     if (!recorder.applyConfig(next)) {
-      replyConfigError(recorder, out);
+      replySensorError(recorder, out, "config failed");
       return false;
     }
     replyConfig(recorder, out);
