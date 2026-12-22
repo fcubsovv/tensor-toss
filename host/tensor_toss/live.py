@@ -5,9 +5,9 @@ import csv
 import sys
 import time
 
-from .device import bmi160, protocol
-from .device.link import Link, LinkError, LinkTimeout, open_link
-from .device.transport import DEFAULT_BAUD, DEFAULT_UDP_PORT
+from .device import bmi160
+from .device.session import Session
+from .device.transport import DEFAULT_BAUD, DEFAULT_UDP_PORT, LinkError
 
 CSV_HEADER = [
     "t_us", "sensor",
@@ -68,63 +68,37 @@ def fmt_vec(v: tuple[float, float, float] | None) -> str:
     return "[" + " ".join(f"{x:8.3f}" for x in v) + "]"
 
 
-def run_live(link: Link, stream, args, stats: dict, csv_writer, csv_file) -> None:
-    info = stream.info
+def run_live(session: Session, args, csv_writer, csv_file) -> None:
+    info = session.stream.info
     count = info.sensor_count
     latest_acc: list[tuple[float, float, float] | None] = [None] * count
     latest_gyro: list[tuple[float, float, float] | None] = [None] * count
     counts = [0] * count
     prev_counts = [0] * count
     last_t_us = 0
-    expected_seq: int | None = None
     display_period = 1.0 / args.refresh
     now = time.monotonic()
     last_display = now
     next_display = now + display_period
-    last_packet = now
-    last_recover = now
-    waiting = False
 
-    while True:
-        try:
-            pkt = link.read_packet(timeout=0.2)
-        except LinkTimeout:
-            pkt = None
-            now = time.monotonic()
-            if not waiting and now - last_packet > 0.5:
-                print("# no data; reconnecting...", flush=True)
-                waiting = True
-            if waiting and now - last_recover >= 0.5:
-                link.recover()
-                last_recover = now
-        if pkt is not None:
-            last_packet = time.monotonic()
-            if waiting:
-                print("# stream resumed", flush=True)
-                waiting = False
-            if expected_seq is not None and pkt.seq != expected_seq:
-                gap = (pkt.seq - expected_seq) & 0xFFFFFFFF
-                if gap < 0x80000000:
-                    stats["lost"] += gap
-            expected_seq = (pkt.seq + 1) & 0xFFFFFFFF
+    def on_stall(stalled):
+        print("# no data; reconnecting..." if stalled else "# stream resumed",
+              flush=True)
 
-            if pkt.type == protocol.PKT_DATA:
-                samples = stream.samples(pkt)
-                if samples:
-                    count_n = len(samples)
-                    counts[pkt.sensor] += count_n
-                    last_t_us = pkt.t_end_us
-                    for t_us, s in samples:
-                        if s.acc is not None:
-                            latest_acc[pkt.sensor] = s.acc
-                        if s.gyro is not None:
-                            latest_gyro[pkt.sensor] = s.gyro
-                        if csv_writer is not None:
-                            a = s.acc or ("", "", "")
-                            g = s.gyro or ("", "", "")
-                            csv_writer.writerow([f"{t_us:.0f}", pkt.sensor, *a, *g])
-            elif pkt.type == protocol.PKT_STOP:
-                return
+    for batch in session.batches(timeout=0.2, on_stall=on_stall):
+        if batch is not None:
+            sid, samples = batch
+            counts[sid] += len(samples)
+            last_t_us = samples[-1][0]
+            for t_us, s in samples:
+                if s.acc is not None:
+                    latest_acc[sid] = s.acc
+                if s.gyro is not None:
+                    latest_gyro[sid] = s.gyro
+                if csv_writer is not None:
+                    a = s.acc or ("", "", "")
+                    g = s.gyro or ("", "", "")
+                    csv_writer.writerow([f"{t_us:.0f}", sid, *a, *g])
 
         now = time.monotonic()
         if now < next_display:
@@ -136,7 +110,7 @@ def run_live(link: Link, stream, args, stats: dict, csv_writer, csv_file) -> Non
         )
         print(
             f"t={last_t_us / 1e6:8.3f}s  {rates}  "
-            f"lost={stats['lost']}  crc={link.stats.crc_errors}"
+            f"lost={session.link.stats.lost}  crc={session.link.stats.crc_errors}"
         )
         for i in range(count):
             print(
@@ -174,35 +148,27 @@ def main(argv: list[str] | None = None) -> int:
     if csv_writer is not None:
         csv_writer.writerow(CSV_HEADER)
 
-    stats = {"lost": 0}
     try:
-        with open_link(args) as link:
-            stop_info = None
-            need_stop = False
+        with Session(args, set_cmd) as session:
+            print(
+                f"# {session.link.description}: "
+                f"{bmi160.describe_config(session.stream.info)}"
+            )
             try:
-                link.stop()  # make sure the firmware is idle
-                if set_cmd is not None:
-                    link.command(set_cmd)
-                need_stop = True
-                stream = link.start_stream()
-                print(f"# {link.description}: {bmi160.describe_config(stream.info)}")
-                try:
-                    run_live(link, stream, args, stats, csv_writer, csv_file)
-                except KeyboardInterrupt:
-                    pass
-            finally:
-                if need_stop:
-                    try:
-                        stop_info = link.stop()
-                    except (LinkError, OSError) as e:
-                        print(f"# stop failed: {e}", file=sys.stderr)
-            if stop_info is not None:
-                print(
-                    f"# stop: packets={stop_info.packets_enqueued} "
-                    f"dropped={stop_info.packets_dropped} "
-                    f"duration={stop_info.duration_us / 1e6:.2f}s "
-                    f"seq_lost={stats['lost']} crc={link.stats.crc_errors}"
-                )
+                run_live(session, args, csv_writer, csv_file)
+            except KeyboardInterrupt:
+                pass
+        if session.stop_error is not None:
+            print(f"# stop failed: {session.stop_error}", file=sys.stderr)
+        if session.stop_info is not None:
+            info = session.stop_info
+            print(
+                f"# stop: packets={info.packets_enqueued} "
+                f"dropped={info.packets_dropped} "
+                f"duration={info.duration_us / 1e6:.2f}s "
+                f"seq_lost={session.link.stats.lost} "
+                f"crc={session.link.stats.crc_errors}"
+            )
         return 0
     except (LinkError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)

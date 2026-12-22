@@ -20,8 +20,6 @@ class FrameAverage:
         self._last_value = None
 
     def add(self, t_us, value):
-        if not isinstance(value, Vec3):
-            value = Vec3(*value)
         if self._last_t_us is not None:
             dt = (t_us - self._last_t_us) * 1e-6
             if dt > 0.0:

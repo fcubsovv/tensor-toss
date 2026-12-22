@@ -14,6 +14,8 @@ from .transport import (
 )
 
 _RESEND_INTERVAL_S = 1.0
+_STALL_S = 0.5
+_RECOVER_INTERVAL_S = 0.5
 
 
 @dataclass
@@ -24,9 +26,7 @@ class Stream:
     def samples(self, pkt: protocol.Packet) -> list[tuple[float, Sample]]:
         """Decode one DATA packet into (timestamp_us, Sample) pairs."""
         parser = self.parsers.get(pkt.sensor)
-        if parser is None:
-            return []
-        samples = parser.feed(pkt.payload)
+        samples = parser.feed(pkt.payload) if parser is not None else []
         if not samples:
             return []
         dt_us = 1e6 / self.info.odr_hz
@@ -39,7 +39,9 @@ class Link:
         self.transport = transport
         self.description = transport.description
         self._buf = bytearray()
+        self._expected_seq: int | None = None
         self.stats = protocol.StreamStats()
+        self.stop_info: protocol.StopInfo | None = None
 
     def close(self) -> None:
         self.transport.close()
@@ -138,7 +140,8 @@ class Link:
                         line = self._read_line_until(deadline)
                         if line.startswith("ERR"):
                             raise LinkError(line[3:].strip() or "device error")
-                        return protocol.parse_stop(pkt.payload)
+                        self.stop_info = protocol.parse_stop(pkt.payload)
+                        return self.stop_info
                     continue
             if self._buf and self._buf[0] not in b"#OE" and (
                 self._buf[0] != protocol.MAGIC_BYTES[0]
@@ -182,8 +185,10 @@ class Link:
             if pkt is not None:
                 if pkt.type == protocol.PKT_START:
                     info = protocol.parse_start(pkt.payload)
+                    self._expected_seq = (pkt.seq + 1) & 0xFFFFFFFF
+                    self.stop_info = None
                     parsers = {
-                        i: FifoParser(i, info.acc_lsb_per_g, info.gyr_lsb_per_dps)
+                        i: FifoParser(info.acc_lsb_per_g, info.gyr_lsb_per_dps)
                         for i in range(info.sensor_count)
                     }
                     return Stream(info=info, parsers=parsers)
@@ -199,6 +204,42 @@ class Link:
             if time.monotonic() >= deadline:
                 raise LinkTimeout("timeout waiting for data packet")
             self._pump_until(deadline)
+
+    def _track_seq(self, pkt: protocol.Packet) -> None:
+        if self._expected_seq is not None:
+            gap = (pkt.seq - self._expected_seq) & 0xFFFFFFFF
+            if gap < 0x80000000:
+                self.stats.lost += gap
+        self._expected_seq = (pkt.seq + 1) & 0xFFFFFFFF
+
+    def packets(self, timeout: float = 0.05, on_stall=None):
+        """Yield packets (None on idle timeout), recovering after stalls."""
+        last_packet = last_recover = time.monotonic()
+        stalled = False
+        while True:
+            try:
+                pkt = self.read_packet(timeout)
+            except LinkTimeout:
+                now = time.monotonic()
+                if not stalled and now - last_packet > _STALL_S:
+                    stalled = True
+                    if on_stall is not None:
+                        on_stall(True)
+                if stalled and now - last_recover >= _RECOVER_INTERVAL_S:
+                    self.recover()
+                    last_recover = now
+                yield None
+                continue
+            last_packet = time.monotonic()
+            if stalled:
+                stalled = False
+                if on_stall is not None:
+                    on_stall(False)
+            self._track_seq(pkt)
+            if pkt.type == protocol.PKT_STOP:
+                self.stop_info = protocol.parse_stop(pkt.payload)
+                return
+            yield pkt
 
 
 def open_link(args) -> Link:

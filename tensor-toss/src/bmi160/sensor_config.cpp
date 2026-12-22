@@ -4,64 +4,53 @@
 
 namespace {
 
-struct AccOption {
-  AccRange value;
-  const char* name;
-  float lsbPerG;
-};
-
-struct GyrOption {
-  GyrRange value;
-  const char* name;
-  float lsbPerDps;
-};
-
-struct OdrOption {
-  Odr value;
-  const char* name;
-  float hz;
-};
-
-struct FilterOption {
-  Filter value;
+struct NamedOption {
+  uint8_t value;
   const char* name;
 };
 
-constexpr AccOption kAccOptions[] = {
-    {AccRange::G2, "2g", BMI160_ACC_LSB_PER_G_2G},
-    {AccRange::G4, "4g", BMI160_ACC_LSB_PER_G_4G},
-    {AccRange::G8, "8g", BMI160_ACC_LSB_PER_G_8G},
-    {AccRange::G16, "16g", BMI160_ACC_LSB_PER_G_16G},
+struct ScaledOption {
+  uint8_t value;
+  const char* name;
+  float scale;
 };
 
-constexpr GyrOption kGyrOptions[] = {
-    {GyrRange::DPS2000, "2000dps", BMI160_GYR_LSB_PER_DPS_2000},
-    {GyrRange::DPS1000, "1000dps", BMI160_GYR_LSB_PER_DPS_1000},
-    {GyrRange::DPS500, "500dps", BMI160_GYR_LSB_PER_DPS_500},
-    {GyrRange::DPS250, "250dps", BMI160_GYR_LSB_PER_DPS_250},
-    {GyrRange::DPS125, "125dps", BMI160_GYR_LSB_PER_DPS_125},
+constexpr ScaledOption kAccOptions[] = {
+    {static_cast<uint8_t>(AccRange::G2), "2g", BMI160_ACC_LSB_PER_G_2G},
+    {static_cast<uint8_t>(AccRange::G4), "4g", BMI160_ACC_LSB_PER_G_4G},
+    {static_cast<uint8_t>(AccRange::G8), "8g", BMI160_ACC_LSB_PER_G_8G},
+    {static_cast<uint8_t>(AccRange::G16), "16g", BMI160_ACC_LSB_PER_G_16G},
 };
 
-constexpr OdrOption kOdrOptions[] = {
-    {Odr::HZ25, "25", 25.0f},
-    {Odr::HZ50, "50", 50.0f},
-    {Odr::HZ100, "100", 100.0f},
-    {Odr::HZ200, "200", 200.0f},
-    {Odr::HZ400, "400", 400.0f},
-    {Odr::HZ800, "800", 800.0f},
-    {Odr::HZ1600, "1600", 1600.0f},
+constexpr ScaledOption kGyrOptions[] = {
+    {static_cast<uint8_t>(GyrRange::DPS2000), "2000dps", BMI160_GYR_LSB_PER_DPS_2000},
+    {static_cast<uint8_t>(GyrRange::DPS1000), "1000dps", BMI160_GYR_LSB_PER_DPS_1000},
+    {static_cast<uint8_t>(GyrRange::DPS500), "500dps", BMI160_GYR_LSB_PER_DPS_500},
+    {static_cast<uint8_t>(GyrRange::DPS250), "250dps", BMI160_GYR_LSB_PER_DPS_250},
+    {static_cast<uint8_t>(GyrRange::DPS125), "125dps", BMI160_GYR_LSB_PER_DPS_125},
 };
 
-constexpr FilterOption kFilterOptions[] = {
-    {Filter::OSR4, "osr4"},
-    {Filter::OSR2, "osr2"},
-    {Filter::NORMAL, "normal"},
+constexpr ScaledOption kOdrOptions[] = {
+    {static_cast<uint8_t>(Odr::HZ25), "25", 25.0f},
+    {static_cast<uint8_t>(Odr::HZ50), "50", 50.0f},
+    {static_cast<uint8_t>(Odr::HZ100), "100", 100.0f},
+    {static_cast<uint8_t>(Odr::HZ200), "200", 200.0f},
+    {static_cast<uint8_t>(Odr::HZ400), "400", 400.0f},
+    {static_cast<uint8_t>(Odr::HZ800), "800", 800.0f},
+    {static_cast<uint8_t>(Odr::HZ1600), "1600", 1600.0f},
+};
+
+constexpr NamedOption kFilterOptions[] = {
+    {static_cast<uint8_t>(Filter::OSR4), "osr4"},
+    {static_cast<uint8_t>(Filter::OSR2), "osr2"},
+    {static_cast<uint8_t>(Filter::NORMAL), "normal"},
 };
 
 template <typename Option, size_t N, typename T>
 const char* optionName(const Option (&options)[N], T value) {
+  const uint8_t raw = static_cast<uint8_t>(value);
   for (const auto& option : options) {
-    if (option.value == value) return option.name;
+    if (option.value == raw) return option.name;
   }
   return "?";
 }
@@ -70,11 +59,20 @@ template <typename Option, size_t N, typename T>
 bool parseOption(const Option (&options)[N], const char* name, T& out) {
   for (const auto& option : options) {
     if (strcmp(option.name, name) == 0) {
-      out = option.value;
+      out = static_cast<T>(option.value);
       return true;
     }
   }
   return false;
+}
+
+template <size_t N>
+float optionScale(const ScaledOption (&options)[N], uint8_t value,
+                  float fallback) {
+  for (const auto& option : options) {
+    if (option.value == value) return option.scale;
+  }
+  return fallback;
 }
 
 bool parseBool(const char* value, bool& out) {
@@ -92,24 +90,17 @@ bool parseBool(const char* value, bool& out) {
 }  // namespace
 
 float accLsbPerG(AccRange range) {
-  for (const auto& option : kAccOptions) {
-    if (option.value == range) return option.lsbPerG;
-  }
-  return BMI160_ACC_LSB_PER_G_16G;
+  return optionScale(kAccOptions, static_cast<uint8_t>(range),
+                     BMI160_ACC_LSB_PER_G_16G);
 }
 
 float gyrLsbPerDps(GyrRange range) {
-  for (const auto& option : kGyrOptions) {
-    if (option.value == range) return option.lsbPerDps;
-  }
-  return BMI160_GYR_LSB_PER_DPS_2000;
+  return optionScale(kGyrOptions, static_cast<uint8_t>(range),
+                     BMI160_GYR_LSB_PER_DPS_2000);
 }
 
 float odrHz(Odr odr) {
-  for (const auto& option : kOdrOptions) {
-    if (option.value == odr) return option.hz;
-  }
-  return 800.0f;
+  return optionScale(kOdrOptions, static_cast<uint8_t>(odr), 800.0f);
 }
 
 String formatSensorConfig(const SensorConfig& cfg) {

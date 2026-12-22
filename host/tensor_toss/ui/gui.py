@@ -12,9 +12,18 @@ from .frame_average import FrameAverage
 from .stream import stream_worker
 from .viewer3d import Viewer3D
 
+_BG = "#161f27"
+_PANEL = "#10161c"
+_FG = "#d8e0e8"
+_MUTED = "#9fb3c8"
+_BUTTON = dict(
+    bg="#2a3a48", fg="#ffffff", activebackground="#3a5062",
+    activeforeground="#ffffff", relief=tk.FLAT, padx=10,
+)
+
 
 def _vec(v):
-    return f"{v[0]:+8.3f} {v[1]:+8.3f} {v[2]:+8.3f}"
+    return " ".join(f"{x:+8.3f}" for x in v)
 
 
 class App:
@@ -22,7 +31,7 @@ class App:
         self.root = root
         self.root.title("tensor-toss 3D")
         self.root.geometry("1100x700")
-        self.root.configure(bg="#161f27")
+        self.root.configure(bg=_BG)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self.sensor = 0
@@ -33,42 +42,40 @@ class App:
         self.stop_event = threading.Event()
         self.connected_status = "connecting..."
 
-        top = tk.Frame(root, bg="#161f27", padx=8, pady=6)
+        top = tk.Frame(root, bg=_BG, padx=8, pady=6)
         top.pack(side=tk.TOP, fill=tk.X)
-        tk.Label(top, text="Sensor:", bg="#161f27", fg="#d8e0e8").pack(side=tk.LEFT)
+        tk.Label(top, text="Sensor:", bg=_BG, fg=_FG).pack(side=tk.LEFT)
         self.sensor_var = tk.IntVar(value=0)
         self.radio_buttons = []
         for i in range(protocol.MAX_SENSORS):
             rb = tk.Radiobutton(
                 top, text=f"S{i}", variable=self.sensor_var, value=i,
                 command=self._select_sensor, state=tk.DISABLED,
-                bg="#161f27", fg="#d8e0e8", selectcolor="#2a3a48",
-                activebackground="#161f27", activeforeground="#ffffff",
+                bg=_BG, fg=_FG, selectcolor="#2a3a48",
+                activebackground=_BG, activeforeground="#ffffff",
             )
             rb.pack(side=tk.LEFT, padx=(4, 0))
             self.radio_buttons.append(rb)
         tk.Button(
             top, text="Calibrate (gravity down)", command=self._calibrate,
-            bg="#2a3a48", fg="#ffffff", activebackground="#3a5062",
-            activeforeground="#ffffff", relief=tk.FLAT, padx=10,
+            **_BUTTON,
         ).pack(side=tk.LEFT, padx=(16, 8))
         tk.Button(
             top, text="Calibrate body (flat)", command=self._calibrate_body,
-            bg="#2a3a48", fg="#ffffff", activebackground="#3a5062",
-            activeforeground="#ffffff", relief=tk.FLAT, padx=10,
+            **_BUTTON,
         ).pack(side=tk.LEFT, padx=(0, 8))
         self.status_var = tk.StringVar(value="connecting...")
-        tk.Label(top, textvariable=self.status_var, bg="#161f27", fg="#9fb3c8",
+        tk.Label(top, textvariable=self.status_var, bg=_BG, fg=_MUTED,
                  anchor=tk.W).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        body = tk.Frame(root, bg="#10161c")
+        body = tk.Frame(root, bg=_PANEL)
         body.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         self.viewer = Viewer3D(body)
         self.viewer.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.info_var = tk.StringVar(value="connecting...")
         tk.Label(
             body, textvariable=self.info_var, justify=tk.LEFT, anchor=tk.NW,
-            font=("TkFixedFont", 10), bg="#10161c", fg="#d8e0e8",
+            font=("TkFixedFont", 10), bg=_PANEL, fg=_FG,
             padx=12, pady=12, width=36,
         ).pack(side=tk.RIGHT, fill=tk.Y)
 
@@ -88,21 +95,14 @@ class App:
             self.status_var.set("no data yet")
             return
         est = self.estimators[self.sensor]
-        ok = est.calibrate_body_flat() if body_flat else est.calibrate()
-        if ok:
-            self.acc_accum[self.sensor].reset()
-            self.display_acc[self.sensor] = Vec3(0.0, 0.0, 0.0)
-            if body_flat:
-                self.status_var.set(
-                    f"S{self.sensor}: calibrated (body flat on table)"
-                )
-            else:
-                self.status_var.set(f"S{self.sensor}: calibrated (gravity down)")
-        else:
-            if est.has_samples:
-                self.status_var.set(f"S{self.sensor}: hold still to calibrate")
-            else:
-                self.status_var.set(f"S{self.sensor}: no samples yet")
+        if not (est.calibrate_body_flat() if body_flat else est.calibrate()):
+            reason = "hold still to calibrate" if est.has_samples else "no samples yet"
+            self.status_var.set(f"S{self.sensor}: {reason}")
+            return
+        self.acc_accum[self.sensor].reset()
+        self.display_acc[self.sensor] = Vec3(0.0, 0.0, 0.0)
+        mode = "body flat on table" if body_flat else "gravity down"
+        self.status_var.set(f"S{self.sensor}: calibrated ({mode})")
 
     def _calibrate(self):
         self._calibrate_selected(False)

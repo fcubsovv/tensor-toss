@@ -46,7 +46,6 @@ class Packet:
 @dataclass(frozen=True)
 class StartInfo:
     sensor_count: int
-    odr_code: int
     acc_range: int
     gyr_range: int
     acc_filter: int
@@ -55,7 +54,6 @@ class StartInfo:
     acc_lsb_per_g: float
     gyr_lsb_per_dps: float
     odr_hz: float
-    start_sensor_time: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -69,6 +67,7 @@ class StopInfo:
 class StreamStats:
     crc_errors: int = 0
     malformed: int = 0
+    lost: int = 0
 
 
 def crc16(data: bytes) -> int:
@@ -79,7 +78,6 @@ def parse_start(payload: bytes) -> StartInfo:
     v = struct.unpack(START_FMT, payload)
     return StartInfo(
         sensor_count=v[0],
-        odr_code=v[1],
         acc_range=v[2],
         gyr_range=v[3],
         acc_filter=v[4],
@@ -88,7 +86,6 @@ def parse_start(payload: bytes) -> StartInfo:
         acc_lsb_per_g=v[8],
         gyr_lsb_per_dps=v[9],
         odr_hz=v[10],
-        start_sensor_time=v[11:14],
     )
 
 

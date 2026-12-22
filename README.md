@@ -1,54 +1,105 @@
-# tensor-toss-fisoiia
+# VPV: паспорт твёрдого тела по трём IMU
 
-Электронное ядро на ESP32 + 3 × BMI160 (SPI) и приём сырых данных на ноутбуке.
+Каркас исследовательской работы (ВПВ, механика, 1 семестр ФРКТ) и готовый
+программный скелет для сборки на ESP32 + 3 × GY-BMI160.
+
+**Главная идея.** Один электронный модуль («ядро») с тремя IMU и автономным
+питанием вставляется в разные жёсткие/нежёсткие корпуса. По данным свободного
+полёта, колебаний и контактов мы получаем «паспорт тела»: положение ЦМ
+относительно датчиков, тензор инерции (сначала в форме, потом в абсолютных
+единицах), главные оси/моменты, эквивалентную геометрию, диссипацию, параметры
+контакта/поверхности — и проверяем паспорт предсказанием полёта.
 
 ## Структура
 
 ```
-tensor-toss/                 PlatformIO-проект прошивки ESP32
-  platformio.ini
-  scripts/
-    gen_wifi_config.py       генерация wifi_config.h из WIFI_SSID/WIFI_PASSWORD
-  src/
-    main.cpp                 USB и WiFi UDP: приём команд и запуск Recorder
-    config.h                 пины, дефолты и параметры WiFi
-    protocol.h               формат пакетов ESP32 -> host
-    packet_sink.h            интерфейс приёмника бинарных пакетов
-    bmi160/
-      Bmi160.h/.cpp          драйвер датчика, конфиг, readback-проверка
-      bmi160_regs.h          карта регистров BMI160
-      sensor_config.h/.cpp   диапазоны/ODR/фильтры и их текстовый разбор
-    recorder/
-      recorder.h/.cpp        SPI-шина, опрос FIFO, очередь, отправка в PacketSink
-    commands/
-      commands.h/.cpp        общий обработчик команд info / set / start / stop
-    wifi/
-      wifi_udp.h/.cpp        WiFi STA + UDP: переподключение, команды и пакеты
-host/
-  requirements.txt           pyserial
-  tensor_toss/
-    __main__.py              python -m tensor_toss
-    live.py                  CLI: живой вывод в СИ, CSV или --gui
-    device/
-      protocol.py            пакеты, CRC-16, разбор потока
-      bmi160.py              кадры FIFO BMI160 -> СИ (м/с², рад/с)
-      transport.py           транспорты USB serial и WiFi UDP (+ discovery/recover)
-      link.py                команды, разбор потока, Link поверх транспорта
-    model/
-      math3d.py              алгебра Vec3/Quat с операторами, интеграл поворота
-      noise.py               шумовая модель BMI160, коэффициенты Махони и пороги
-      rest.py                окно статистики и детектор покоя (ZARU)
-      calibration.py         смещения, калибровка по гравитации и плоской позе
-      attitude.py            фильтр Махони, линейное ускорение, сборка модели
-    ui/
-      viewer3d.py            3D-виджет Tkinter (только отрисовка)
-      frame_average.py       среднее ускорение за кадр отрисовки
-      stream.py              фоновый поток: связь, восстановление, декодирование
-      gui.py                 окно: выбор датчика, калибровка, 3D-вид, поток
+docs/PLAN.md                  общий план, эксперименты, тела, роли, таймлайн
+docs/THEORY.md                вся математика, наблюдаемость, бюджет ошибок
+docs/SETUP_AND_PROTOCOLS.md   BOM, сборка, протоколы измерений, безопасность
+docs/SOFTWARE.md              архитектура софта, формат данных, что уже работает
+docs/EQUIPMENT_UPDATE.md      уточнение под заказ: батарея/плата, AWG30, учёт ядра
+personal_tech/VPV_personal_tech.pdf  личный технический план (полный, не для показа)
+tensor-toss/                  прошивка ESP32 (PlatformIO): 3 × BMI160 SPI/FIFO,
+                              USB serial и WiFi UDP
+host/tensor_toss/             приём на ноутбуке: CLI, CSV, 3D-визуализация
+analysis/vpv/                 Python-пакет обработки
+analysis/tests/               синтетические тесты ядра
+templates/                    шаблоны журнала экспериментов и паспорта тела
+microcontroller/              ранний прототип прошивки (reference)
+get_info.py                   ранний парсер бинарного потока microcontroller/
+AGENTS.md                     рабочие принципы проекта
 ```
 
-Старые материалы (`microcontroller/`, `get_info.py`) пока оставлены как есть.
-Принципы работы над проектом — в `AGENTS.md`.
+Актуальные прошивка и приём — `tensor-toss/` и `host/`; `microcontroller/` и
+`get_info.py` — ранний прототип с другим форматом пакетов. Подробности
+архитектуры — в `docs/SOFTWARE.md`.
+
+## Быстрый старт (без железа)
+
+```bash
+cd tensor-toss-fisoiia
+PYTHONPATH=analysis python3 analysis/tests/test_synthetic.py
+```
+
+Проверяются: идентификация формы тензора инерции двумя методами, локализация ЦМ,
+взаимная калибровка поворотов/расстояний датчиков, детектор нежёсткости,
+маятник + привязка абсолютного масштаба, эквивалентный бокс, контактная точка.
+
+## Быстрый старт (с железом)
+
+1. Собрать по `docs/SETUP_AND_PROTOCOLS.md`.
+2. Залить `tensor-toss/` (PlatformIO, плата ESP32 Dev Module). Скорость Serial 921600.
+3. Подключить USB (или настроить WiFi через `WIFI_SSID`/`WIFI_PASSWORD`) и
+   запустить приём на ноутбуке:
+   ```bash
+   pip install -r host/requirements.txt
+   PYTHONPATH=host python3 -m tensor_toss --csv capture.csv
+   ```
+   Для 3D-визуализации — `--gui`, для WiFi — `--wifi` (подробности ниже).
+4. Разбор:
+   ```bash
+   PYTHONPATH=analysis python3 -m vpv.pipeline throw.csv \
+       --acc-range 8g --gyro-range 2000dps --mass 0.30 \
+       --i-axis-measured 0.0042 --out passport_raw.json
+   ```
+   (Для реальной сборки перед этим нужно подставить калиброванные повороты датчиков
+   — см. `docs/SOFTWARE.md`, раздел про калибровки.)
+
+## Статус
+
+- Работает и проверено на синтетике: `mathutils`, `simulate`, `inertia_id`,
+  `cm_location`, `calibration` (повороты/смещения/время), `rigid_check`,
+  `pendulum`, `geometrize`, `impact` (линия действия), `pipeline`, `io_log`.
+- Прошивка `tensor-toss/` и приём `host/tensor_toss/` реализованы: SPI/FIFO
+  3 × BMI160, бинарный поток с CRC, USB serial и WiFi UDP, калибровки и
+  3D-визуализация.
+- Каркасы с формулами, требующие проверки на реальных данных: `segmentation`
+  (пороги фаз), `rolling_surface`, `granular`, визуализация/анимация (нужен
+  matplotlib; не входит в обязательные зависимости).
+- Это именно скелет и расчётное ядро, а не финальный отчёт.
+
+## Документация, офлайн-анализ и legacy
+
+- `docs/PLAN.md` — план работы и эксперименты; `docs/THEORY.md` — формулы,
+  наблюдаемость и бюджет ошибок; `docs/SETUP_AND_PROTOCOLS.md` — сборка и
+  протоколы измерений; `docs/SOFTWARE.md` — архитектура софта и форматы
+  данных; `docs/EQUIPMENT_UPDATE.md` — питание, провода и учёт ядра.
+- `personal_tech/VPV_personal_tech.tex` (и `.pdf`) — личный технический план.
+- `analysis/vpv/` — офлайн-ядро паспорта тела: тензор инерции, ЦМ датчиков,
+  калибровки, маятник, удары, эквивалентная геометрия. Проверка на синтетике:
+
+  ```bash
+  PYTHONPATH=analysis python3 analysis/tests/test_synthetic.py
+  PYTHONPATH=analysis python3 analysis/scripts/synthetic_demo.py
+  ```
+
+  `analysis/io_log.py` читает старый широкий CSV-формат прошивки
+  (`t_us,s0_ax,...`); текущий host пишет длинный CSV
+  (`t_us,sensor,ax_m_s2,...`), поэтому для новых записей нужен адаптер.
+- `templates/` — шаблоны журнала экспериментов и паспорта тела.
+- `microcontroller/` и `get_info.py` — legacy-прототип: SPI-логгер и парсер
+  его бинарного потока; актуальные прошивка и приём — в `tensor-toss/` и
+  `host/`.
 
 ## Железо
 
@@ -282,7 +333,8 @@ bias (порядка °/с) не мешает ZARU. Это убирает быс
 поэтому при движении линейное ускорение и коррекция ориентации —
 приближённые. Модуль `ui/viewer3d.py` отвечает только за отрисовку,
 `model/attitude.py` — за фильтр и линейное ускорение; калибровка и детектор
-покоя вынесены в `model/calibration.py` и `model/rest.py`.
+покоя вынесены в `model/calibration.py` и `model/rest.py`, пороги — в
+`model/noise.py`.
 
 ## Синхронизация
 

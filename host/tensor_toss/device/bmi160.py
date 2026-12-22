@@ -49,32 +49,23 @@ def describe_config(info) -> str:
 
 @dataclass(frozen=True)
 class Sample:
-    sensor: int
     acc: tuple[float, float, float] | None   # m/s^2
     gyro: tuple[float, float, float] | None  # rad/s
-    sensortime: int | None = None            # raw 24-bit ticks if present
 
 
 class FifoParser:
     """Parses raw BMI160 FIFO bytes (header mode) into physical samples."""
 
-    def __init__(
-        self, sensor: int, acc_lsb_per_g: float, gyr_lsb_per_dps: float
-    ):
-        self.sensor = sensor
+    def __init__(self, acc_lsb_per_g: float, gyr_lsb_per_dps: float):
         self._acc_scale = G0 / acc_lsb_per_g
         self._gyr_scale = DPS_TO_RAD_S / gyr_lsb_per_dps
         self._buf = bytearray()
-        self.last_sensortime: int | None = None
-        self.skipped_frames = 0
-        self.malformed = 0
 
     def feed(self, data: bytes) -> list[Sample]:
         buf = self._buf
         buf.extend(data)
         out: list[Sample] = []
-        i = 0
-        n = len(buf)
+        i, n = 0, len(buf)
         while i < n:
             hdr = buf[i]
             if hdr in (0x8C, 0x84, 0x88):
@@ -93,25 +84,16 @@ class FifoParser:
                 else:
                     acc = None
                     gyro = tuple(v * self._gyr_scale for v in vals)
-                out.append(Sample(self.sensor, acc, gyro, self.last_sensortime))
+                out.append(Sample(acc, gyro))
             elif hdr == 0x44:  # SENSORTIME frame
                 if i + 4 > n:
                     break
-                self.last_sensortime = (
-                    buf[i + 1] | (buf[i + 2] << 8) | (buf[i + 3] << 16)
-                )
                 i += 4
-            elif hdr == 0x40:  # skip frame
-                if i + 2 > n:
-                    break
-                self.skipped_frames += buf[i + 1]
-                i += 2
-            elif hdr == 0x48:  # FIFO config change frame
+            elif hdr in (0x40, 0x48):  # skip / FIFO config change frame
                 if i + 2 > n:
                     break
                 i += 2
             else:
-                self.malformed += 1
                 i += 1
         if i:
             del buf[:i]
