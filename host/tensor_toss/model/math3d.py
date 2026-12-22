@@ -83,6 +83,22 @@ def quat_from_axis_angle(axis: Vec3, angle: float) -> Quat:
     return (math.cos(angle * 0.5), axis[0] * s, axis[1] * s, axis[2] * s)
 
 
+def quat_integrate(q: Quat, omega: Vec3, dt: float) -> Quat:
+    """Advance orientation q by constant body-frame angular velocity omega.
+
+    Kinematics: q_dot = 1/2 * q ⊗ [0, omega], so over a step dt:
+        q(t + dt) = q ⊗ [cos(|omega| dt / 2),
+                         sin(|omega| dt / 2) * omega / |omega|].
+    This is the exact constant-rate update on SO(3); normalization removes
+    accumulated round-off.
+    """
+    wn = norm(omega)
+    if wn < 1e-12 or dt == 0.0:
+        return q
+    dq = quat_from_axis_angle(scale(omega, 1.0 / wn), wn * dt)
+    return quat_normalize(quat_mul(q, dq))
+
+
 def quat_from_two_vectors(a: Vec3, b: Vec3) -> Quat:
     """Shortest-arc rotation mapping unit vector a to unit vector b."""
     a = normalize(a)
