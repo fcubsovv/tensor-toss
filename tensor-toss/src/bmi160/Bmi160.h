@@ -19,8 +19,6 @@ public:
   size_t   readFifo(uint8_t* buf, size_t maxLen);
   uint32_t readSensorTime();
 
-  const SensorConfig& config() const { return cfg_; }
-
 private:
   void    writeReg(uint8_t reg, uint8_t value);
   uint8_t readReg(uint8_t reg);

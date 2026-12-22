@@ -1,7 +1,7 @@
 #include "wifi_udp.h"
 
 bool WifiUdp::begin(const char* ssid, const char* password, uint16_t port,
-                    uint32_t connectTimeoutMs, uint32_t reconnectIntervalMs) {
+                    uint32_t reconnectIntervalMs) {
   if (ssid == nullptr || ssid[0] == '\0') return false;
   udpMutex_ = xSemaphoreCreateMutex();
   if (udpMutex_ == nullptr) return false;
@@ -14,29 +14,8 @@ bool WifiUdp::begin(const char* ssid, const char* password, uint16_t port,
   WiFi.setAutoReconnect(true);
   WiFi.begin(ssid, password);
   enabled_ = true;
-
-  const uint32_t start = millis();
-  while (WiFi.status() != WL_CONNECTED &&
-         (millis() - start) < connectTimeoutMs) {
-    delay(50);
-  }
-
-  if (WiFi.status() == WL_CONNECTED) {
-    xSemaphoreTake(udpMutex_, portMAX_DELAY);
-    const bool bound = bindSocketLocked();
-    xSemaphoreGive(udpMutex_);
-    if (bound) {
-      ready_ = true;
-      lastIp_ = WiFi.localIP();
-      Serial.print("# wifi ready: ");
-      Serial.print(lastIp_.toString());
-      Serial.print(" port ");
-      Serial.println(port_);
-    }
-  } else {
-    lastReconnectMs_ = millis();
-    Serial.println("# wifi connecting; will retry");
-  }
+  lastReconnectMs_ = millis();
+  Serial.println("# wifi connecting");
   return true;
 }
 

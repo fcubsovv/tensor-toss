@@ -2,7 +2,9 @@
 
 PlatformIO runs this before building. Pass WIFI_SSID and WIFI_PASSWORD in the
 environment; no local config file or manual copy is needed. The generated
-header lives under .pio/ (already ignored by git).
+header lives under .pio/ (already ignored by git). If the variables are not
+passed at all, an existing generated header is kept; WIFI_SSID="" disables
+WiFi.
 """
 
 import os
@@ -27,6 +29,11 @@ def c_string(value: str) -> str:
 
 
 def generate_header() -> None:
+    # Keep the last generated credentials when the variables are not passed at
+    # all; set WIFI_SSID="" explicitly to disable WiFi.
+    if "WIFI_SSID" not in os.environ and "WIFI_PASSWORD" not in os.environ:
+        if OUT_FILE.exists():
+            return
     ssid = os.environ.get("WIFI_SSID", "")
     password = os.environ.get("WIFI_PASSWORD", "")
     content = (

@@ -5,7 +5,8 @@ void Bmi160::prepareCs(uint8_t csPin) {
   digitalWrite(csPin, HIGH);
 }
 
-bool Bmi160::begin(SPIClass& spi, uint8_t csPin, uint32_t spiClockHz, const SensorConfig& cfg) {
+bool Bmi160::begin(SPIClass& spi, uint8_t csPin, uint32_t spiClockHz,
+                   const SensorConfig& cfg) {
   spi_ = &spi;
   csPin_ = csPin;
   spiClockHz_ = spiClockHz;
@@ -39,19 +40,22 @@ bool Bmi160::applyConfig(const SensorConfig& cfg) {
   uint8_t fifoCfg = BMI160_FIFO_GYR_EN | BMI160_FIFO_ACC_EN | BMI160_FIFO_HEADER_EN;
   if (cfg.fifoTime) fifoCfg |= BMI160_FIFO_TIME_EN;
 
-  writeReg(BMI160_REG_ACC_RANGE, static_cast<uint8_t>(cfg.accRange));
-  writeReg(BMI160_REG_GYR_RANGE, static_cast<uint8_t>(cfg.gyrRange));
-  writeReg(BMI160_REG_ACC_CONF, accConf);
-  writeReg(BMI160_REG_GYR_CONF, gyrConf);
-  writeReg(BMI160_REG_FIFO_CONFIG_1, fifoCfg);
+  struct RegValue {
+    uint8_t reg;
+    uint8_t value;
+  };
+  const RegValue regs[] = {
+      {BMI160_REG_ACC_RANGE, static_cast<uint8_t>(cfg.accRange)},
+      {BMI160_REG_GYR_RANGE, static_cast<uint8_t>(cfg.gyrRange)},
+      {BMI160_REG_ACC_CONF, accConf},
+      {BMI160_REG_GYR_CONF, gyrConf},
+      {BMI160_REG_FIFO_CONFIG_1, fifoCfg},
+  };
+  for (const auto& r : regs) writeReg(r.reg, r.value);
 
   // Readback verifies that every SPI line is alive and the config really stuck.
-  const bool ok =
-      readReg(BMI160_REG_ACC_RANGE) == static_cast<uint8_t>(cfg.accRange) &&
-      readReg(BMI160_REG_GYR_RANGE) == static_cast<uint8_t>(cfg.gyrRange) &&
-      readReg(BMI160_REG_ACC_CONF) == accConf &&
-      readReg(BMI160_REG_GYR_CONF) == gyrConf &&
-      readReg(BMI160_REG_FIFO_CONFIG_1) == fifoCfg;
+  bool ok = true;
+  for (const auto& r : regs) ok = (readReg(r.reg) == r.value) && ok;
 
   flushFifo();
   return ok;

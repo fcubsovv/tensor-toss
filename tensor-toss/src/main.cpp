@@ -19,7 +19,8 @@ public:
 Recorder recorder;
 WifiUdp wifi;
 SerialSink serialSink;
-char lineBuf[160];
+constexpr size_t kCommandMax = 160;
+char lineBuf[kCommandMax];
 size_t lineLen = 0;
 
 void pollSerial() {
@@ -38,7 +39,7 @@ void pollSerial() {
 }
 
 void pollWifi() {
-  char buf[160];
+  char buf[kCommandMax];
   const int n = wifi.poll(buf, sizeof(buf) - 1);
   if (n <= 0) return;
   buf[n] = '\0';
@@ -53,7 +54,7 @@ void setup() {
   Serial.setTxBufferSize(config::kSerialTxBuffer);
   Serial.begin(config::kSerialBaud);
 
-  if (!recorder.begin(config::makeRecorderConfig())) {
+  if (!recorder.begin(RecorderConfig{})) {
     Serial.println("ERR init failed");
     while (true) delay(1000);
   }
@@ -61,8 +62,7 @@ void setup() {
   Serial.println(formatSensorConfig(recorder.config()));
 
   if (!wifi.begin(config::kWifiSsid, config::kWifiPassword,
-                  config::kWifiPort, config::kWifiConnectTimeoutMs,
-                  config::kWifiReconnectIntervalMs)) {
+                  config::kWifiPort, config::kWifiReconnectIntervalMs)) {
     Serial.println("# wifi disabled: set WIFI_SSID/WIFI_PASSWORD at build time");
   }
 }

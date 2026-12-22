@@ -38,6 +38,7 @@ private:
                      uint32_t tStartUs, uint32_t tEndUs, uint32_t sensorTime,
                      const uint8_t* payload, uint16_t len,
                      uint16_t flags, uint32_t waitMs);
+  bool waitDrained(uint32_t timeoutMs);
   uint32_t nowRelUs() const;
 
   RecorderConfig cfg_;

@@ -12,11 +12,10 @@
 // the peer that sent the last command.
 class WifiUdp : public PacketSink {
 public:
-  // Starts WiFi STA and waits up to connectTimeoutMs for the first connection.
-  // Returns false only when credentials are empty (WiFi disabled). If the AP
-  // is not reachable yet, returns true and keeps retrying from poll().
+  // Starts WiFi STA in the background. Returns false only when credentials
+  // are empty (WiFi disabled). poll() reports readiness and keeps retrying.
   bool begin(const char* ssid, const char* password, uint16_t port,
-             uint32_t connectTimeoutMs, uint32_t reconnectIntervalMs);
+             uint32_t reconnectIntervalMs);
 
   // Reads one command datagram. Returns its length, or 0 if none.
   // Also maintains the connection and re-binds UDP after reconnects.

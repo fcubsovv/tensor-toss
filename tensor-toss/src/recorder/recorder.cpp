@@ -12,7 +12,24 @@ constexpr uint32_t kSendCore = 0;
 constexpr uint32_t kIdlePollMs = 5;
 constexpr uint32_t kControlWaitMs = 100;
 constexpr uint32_t kDrainTimeoutMs = 30000;
+constexpr uint32_t kAbortTimeoutMs = 1000;
 constexpr uint32_t kSendRetryMs = 5;
+
+StartPayload makeStartPayload(uint8_t sensorCount, const SensorConfig& sensor) {
+  StartPayload sp{};
+  sp.sensorCount = sensorCount;
+  sp.odrCode = static_cast<uint8_t>(sensor.odr);
+  sp.accRange = static_cast<uint8_t>(sensor.accRange);
+  sp.gyrRange = static_cast<uint8_t>(sensor.gyrRange);
+  sp.accFilter = static_cast<uint8_t>(sensor.accFilter);
+  sp.gyrFilter = static_cast<uint8_t>(sensor.gyrFilter);
+  sp.fifoTime = sensor.fifoTime ? 1 : 0;
+  sp.accLsbPerG = accLsbPerG(sensor.accRange);
+  sp.gyrLsbPerDps = gyrLsbPerDps(sensor.gyrRange);
+  sp.odrHz = odrHz(sensor.odr);
+  return sp;
+}
+
 }  // namespace
 
 bool Recorder::begin(const RecorderConfig& cfg) {
@@ -81,18 +98,7 @@ bool Recorder::start(PacketSink* sink) {
   packetsDropped_ = 0;
   tStartUs_ = esp_timer_get_time();
 
-  StartPayload sp{};
-  sp.sensorCount = cfg_.sensorCount;
-  sp.odrCode = static_cast<uint8_t>(cfg_.sensor.odr);
-  sp.accRange = static_cast<uint8_t>(cfg_.sensor.accRange);
-  sp.gyrRange = static_cast<uint8_t>(cfg_.sensor.gyrRange);
-  sp.accFilter = static_cast<uint8_t>(cfg_.sensor.accFilter);
-  sp.gyrFilter = static_cast<uint8_t>(cfg_.sensor.gyrFilter);
-  sp.fifoTime = cfg_.sensor.fifoTime ? 1 : 0;
-  sp.accLsbPerG = accLsbPerG(cfg_.sensor.accRange);
-  sp.gyrLsbPerDps = gyrLsbPerDps(cfg_.sensor.gyrRange);
-  sp.odrHz = odrHz(cfg_.sensor.odr);
-
+  StartPayload sp = makeStartPayload(cfg_.sensorCount, cfg_.sensor);
   for (uint8_t i = 0; i < cfg_.sensorCount; ++i) imu_[i].flushFifo();
   for (uint8_t i = 0; i < cfg_.sensorCount; ++i) {
     sp.startSensorTime[i] = imu_[i].readSensorTime();
@@ -124,21 +130,21 @@ void Recorder::stop() {
 
   xSemaphoreGive(pollMutex_);
 
-  const uint32_t waitStart = millis();
-  while (packetsWritten_ != packetsEnqueued_ &&
-         (millis() - waitStart) < kDrainTimeoutMs) {
-    delay(2);
-  }
-  if (packetsWritten_ != packetsEnqueued_) {
+  if (!waitDrained(kDrainTimeoutMs)) {
     // Link stayed unavailable: let the sender discard the rest quickly.
     // The flag is cleared by the next start().
     abortSend_ = true;
-    while (packetsWritten_ != packetsEnqueued_ &&
-           (millis() - waitStart) < kDrainTimeoutMs + 1000) {
-      delay(1);
-    }
+    waitDrained(kAbortTimeoutMs);
   }
   if (sink_ != nullptr) sink_->flush();
+}
+
+bool Recorder::waitDrained(uint32_t timeoutMs) {
+  const uint32_t start = millis();
+  while (packetsWritten_ != packetsEnqueued_ && millis() - start < timeoutMs) {
+    delay(1);
+  }
+  return packetsWritten_ == packetsEnqueued_;
 }
 
 void Recorder::acquisitionTaskEntry(void* arg) {
