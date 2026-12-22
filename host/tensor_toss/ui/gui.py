@@ -31,6 +31,7 @@ class App:
         self.display_acc = []
         self.queue = queue.Queue()
         self.stop_event = threading.Event()
+        self.connected_status = "connecting..."
 
         top = tk.Frame(root, bg="#161f27", padx=8, pady=6)
         top.pack(side=tk.TOP, fill=tk.X)
@@ -98,7 +99,10 @@ class App:
             else:
                 self.status_var.set(f"S{self.sensor}: calibrated (gravity down)")
         else:
-            self.status_var.set(f"S{self.sensor}: no samples yet")
+            if est.has_samples:
+                self.status_var.set(f"S{self.sensor}: hold still to calibrate")
+            else:
+                self.status_var.set(f"S{self.sensor}: no samples yet")
 
     def _calibrate(self):
         self._calibrate_selected(False)
@@ -112,6 +116,7 @@ class App:
             f"Sensor S{self.sensor}",
             f"calibrated: {'yes' if est.calibrated else 'no'}",
             f"frame: {'body (flat)' if est.body_calibrated else 'sensor'}",
+            f"rest: {'yes' if est.is_resting else 'no'}",
             "",
             "acc body [m/s^2]",
             "  " + _vec(est.acc_body),
@@ -158,7 +163,13 @@ class App:
                     rb.configure(
                         state=tk.NORMAL if i < info.sensor_count else tk.DISABLED
                     )
-                self.status_var.set(f"connected: {bmi160.describe_config(info)}")
+                self.connected_status = f"connected: {bmi160.describe_config(info)}"
+                self.status_var.set(self.connected_status)
+            elif kind == "status":
+                if msg[1] is None:
+                    self.status_var.set(self.connected_status)
+                else:
+                    self.status_var.set(msg[1])
             elif kind == "batch":
                 _, sid, samples = msg
                 if 0 <= sid < len(self.estimators):
@@ -195,8 +206,10 @@ class App:
 
     def _on_close(self):
         self.stop_event.set()
-        self.worker.join(timeout=2.0)
         self.root.destroy()
+
+    def shutdown(self):
+        self.worker.join(timeout=0.5)
 
 
 def run_gui(args, set_cmd):
@@ -205,6 +218,7 @@ def run_gui(args, set_cmd):
     except tk.TclError as e:
         print(f"error: cannot open GUI display: {e}", file=sys.stderr)
         return 1
-    App(root, args, set_cmd)
+    app = App(root, args, set_cmd)
     root.mainloop()
+    app.shutdown()
     return 0
