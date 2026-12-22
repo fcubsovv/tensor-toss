@@ -50,6 +50,7 @@ private:
 
   PacketSink*       sink_ = nullptr;
   volatile bool     recording_ = false;
+  volatile bool     abortSend_ = false;
   bool              begun_ = false;
   int8_t            failedSensor_ = -1;
   uint8_t           failedChipId_ = 0;

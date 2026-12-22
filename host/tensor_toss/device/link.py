@@ -13,6 +13,8 @@ from .transport import (
     UdpTransport,
 )
 
+_RESEND_INTERVAL_S = 1.0
+
 
 @dataclass
 class Stream:
@@ -48,8 +50,16 @@ class Link:
     def __exit__(self, *exc) -> None:
         self.close()
 
+    def recover(self) -> bool:
+        """Best-effort recovery after missing data (UDP re-discovery)."""
+        return self.transport.recover()
+
     def _pump(self, timeout: float = 0.05) -> None:
-        chunk = self.transport.read(timeout)
+        try:
+            chunk = self.transport.read(timeout)
+        except OSError:
+            time.sleep(min(max(timeout, 0.0), 0.02))
+            return
         if chunk:
             self._buf.extend(chunk)
 
@@ -59,7 +69,10 @@ class Link:
             self._pump(min(0.05, remaining))
 
     def _write_line(self, text: str) -> None:
-        self.transport.write((text + "\n").encode())
+        try:
+            self.transport.write((text + "\n").encode())
+        except OSError:
+            pass
 
     def _read_line_until(self, deadline: float) -> str:
         while True:
@@ -82,13 +95,17 @@ class Link:
         return line
 
     def command(self, cmd: str, timeout: float = 2.0) -> str:
-        self._write_line(cmd)
         deadline = time.monotonic() + timeout
+        next_send = 0.0
         while True:
+            now = time.monotonic()
+            if now >= deadline:
+                raise LinkTimeout("timeout waiting for device response")
+            if now >= next_send:
+                self._write_line(cmd)
+                next_send = now + _RESEND_INTERVAL_S
             line = self._handle_text(deadline)
             if line is None:
-                if time.monotonic() >= deadline:
-                    raise LinkTimeout("timeout waiting for device response")
                 self._pump_until(deadline)
                 continue
             if line.startswith("OK"):
@@ -96,10 +113,14 @@ class Link:
 
     def stop(self, timeout: float = 4.0) -> protocol.StopInfo | None:
         """Stop recording; works both when idle and when streaming."""
-        self._write_line("stop")
         deadline = time.monotonic() + timeout
+        next_send = 0.0
         saw_binary = False
         while True:
+            now = time.monotonic()
+            if now >= next_send:
+                self._write_line("stop")
+                next_send = now + _RESEND_INTERVAL_S
             line = self._handle_text(deadline)
             if line is not None:
                 if line.startswith("OK"):
@@ -107,6 +128,7 @@ class Link:
                 if line.startswith("# ready"):
                     # The port may have reset the board; resend stop after it boots.
                     self._write_line("stop")
+                    next_send = time.monotonic() + _RESEND_INTERVAL_S
                 continue
             if self._buf and self._buf[0] == protocol.MAGIC_BYTES[0]:
                 pkt = protocol.take_packet(self._buf, self.stats)
@@ -126,10 +148,26 @@ class Link:
             self._pump_until(deadline)
 
     def start_stream(self, timeout: float = 3.0) -> Stream:
-        self._write_line("start")
         deadline = time.monotonic() + timeout
+        next_send = 0.0
         while True:
-            line = self._handle_text(deadline)
+            now = time.monotonic()
+            if now >= deadline:
+                raise LinkTimeout("timeout waiting for START packet")
+            if now >= next_send:
+                self._write_line("start")
+                next_send = now + _RESEND_INTERVAL_S
+            try:
+                line = self._handle_text(deadline)
+            except LinkError as e:
+                if str(e).strip() == "busy":
+                    try:
+                        self.stop(timeout=min(1.0, max(0.1, deadline - time.monotonic())))
+                    except LinkError:
+                        pass
+                    next_send = 0.0
+                    continue
+                raise
             if line is not None:
                 continue
             pkt = protocol.take_packet(self._buf, self.stats)
@@ -142,8 +180,6 @@ class Link:
                     }
                     return Stream(info=info, parsers=parsers)
                 continue
-            if time.monotonic() >= deadline:
-                raise LinkTimeout("timeout waiting for START packet")
             self._pump_until(deadline)
 
     def read_packet(self, timeout: float = 2.0) -> protocol.Packet:

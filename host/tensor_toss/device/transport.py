@@ -44,6 +44,10 @@ class Transport:
     def read(self, timeout: float) -> bytes:
         raise NotImplementedError
 
+    def recover(self) -> bool:
+        """Best-effort transport recovery after missing data; True if attempted."""
+        return False
+
     def flush(self) -> None:
         pass
 
@@ -91,15 +95,18 @@ class UdpTransport(Transport):
         self.sock.bind(("", 0))
         try:
             if host:
-                self.peer = (socket.gethostbyname(host), port)
+                self._set_peer(socket.gethostbyname(host))
             else:
-                self.peer = self._discover(port, discovery_timeout)
+                self._discover(port, discovery_timeout)
         except Exception:
             self.sock.close()
             raise
+
+    def _set_peer(self, ip: str) -> None:
+        self.peer = (ip, self.port)
         self.description = f"udp {self.peer[0]}:{self.peer[1]}"
 
-    def _discover(self, port: int, timeout: float) -> tuple[str, int]:
+    def _discover(self, port: int, timeout: float) -> None:
         deadline = time.monotonic() + timeout
         next_send = 0.0
         while True:
@@ -118,7 +125,19 @@ class UdpTransport(Transport):
                 continue
             data, addr = self.sock.recvfrom(2048)
             if data.startswith(_DISCOVER_REPLY):
-                return addr
+                self._set_peer(addr[0])
+                return
+
+    def recover(self) -> bool:
+        """Ask the ESP32 to refresh its peer address and update ours on reply."""
+        sent = False
+        for addr in (("255.255.255.255", self.port), self.peer):
+            try:
+                self.sock.sendto(b"discover\n", addr)
+                sent = True
+            except OSError:
+                pass
+        return sent
 
     def write(self, data: bytes) -> None:
         self.sock.sendto(data, self.peer)
@@ -128,8 +147,15 @@ class UdpTransport(Transport):
         if not ready:
             return b""
         data, addr = self.sock.recvfrom(65535)
-        if addr != self.peer:
+        if addr[1] != self.port:
             return b""
+        if data.startswith(_DISCOVER_REPLY):
+            if addr[0] != self.peer[0]:
+                self._set_peer(addr[0])
+            return b""
+        # The ESP32 may get a new DHCP address after reconnecting.
+        if addr[0] != self.peer[0]:
+            self._set_peer(addr[0])
         return data
 
     def close(self) -> None:

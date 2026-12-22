@@ -47,6 +47,7 @@ constexpr size_t   kQueueBytes    = 64 * 1024;
 // scripts/gen_wifi_config.py from WIFI_SSID/WIFI_PASSWORD. Empty SSID disables WiFi.
 constexpr uint16_t kWifiPort = 44444;
 constexpr uint32_t kWifiConnectTimeoutMs = 15000;
+constexpr uint32_t kWifiReconnectIntervalMs = 5000;
 
 inline RecorderConfig makeRecorderConfig() {
   RecorderConfig cfg;

@@ -12,6 +12,7 @@ constexpr uint32_t kSendCore = 0;
 constexpr uint32_t kIdlePollMs = 5;
 constexpr uint32_t kControlWaitMs = 100;
 constexpr uint32_t kDrainTimeoutMs = 30000;
+constexpr uint32_t kSendRetryMs = 5;
 }  // namespace
 
 bool Recorder::begin(const RecorderConfig& cfg) {
@@ -73,6 +74,7 @@ bool Recorder::start(PacketSink* sink) {
   xSemaphoreTake(pollMutex_, portMAX_DELAY);
 
   sink_ = sink;
+  abortSend_ = false;
   seq_ = 0;
   packetsEnqueued_ = 0;
   packetsWritten_ = 0;
@@ -127,6 +129,15 @@ void Recorder::stop() {
          (millis() - waitStart) < kDrainTimeoutMs) {
     delay(2);
   }
+  if (packetsWritten_ != packetsEnqueued_) {
+    // Link stayed unavailable: let the sender discard the rest quickly.
+    // The flag is cleared by the next start().
+    abortSend_ = true;
+    while (packetsWritten_ != packetsEnqueued_ &&
+           (millis() - waitStart) < kDrainTimeoutMs + 1000) {
+      delay(1);
+    }
+  }
   if (sink_ != nullptr) sink_->flush();
 }
 
@@ -176,8 +187,20 @@ void Recorder::senderLoop() {
     const size_t n = xMessageBufferReceive(queue_, rxPacket_, sizeof(rxPacket_),
                                            pdMS_TO_TICKS(50));
     if (n == 0) continue;
-    if (sink_ == nullptr || !sink_->send(rxPacket_, n)) {
-      packetsDropped_ = packetsDropped_ + 1;
+
+    // Keep the packet queued until the sink accepts it: a temporary WiFi
+    // outage must not discard data that still fits in the message buffer.
+    bool sent = false;
+    while (!sent) {
+      if (abortSend_) {
+        packetsDropped_ = packetsDropped_ + 1;
+        break;
+      }
+      if (sink_ != nullptr && sink_->send(rxPacket_, n)) {
+        sent = true;
+        break;
+      }
+      vTaskDelay(pdMS_TO_TICKS(kSendRetryMs));
     }
     packetsWritten_ = packetsWritten_ + 1;
   }

@@ -60,16 +60,10 @@ void setup() {
   Serial.print("# ready: ");
   Serial.println(formatSensorConfig(recorder.config()));
 
-  if (config::kWifiSsid[0] == '\0') {
-    Serial.println("# wifi disabled: set kWifiSsid/kWifiPassword in config.h");
-  } else if (wifi.begin(config::kWifiSsid, config::kWifiPassword,
-                        config::kWifiPort, config::kWifiConnectTimeoutMs)) {
-    Serial.print("# wifi ready: ");
-    Serial.print(wifi.ip().toString());
-    Serial.print(" port ");
-    Serial.println(config::kWifiPort);
-  } else {
-    Serial.println("# wifi connect failed; USB control only");
+  if (!wifi.begin(config::kWifiSsid, config::kWifiPassword,
+                  config::kWifiPort, config::kWifiConnectTimeoutMs,
+                  config::kWifiReconnectIntervalMs)) {
+    Serial.println("# wifi disabled: set WIFI_SSID/WIFI_PASSWORD at build time");
   }
 }
 

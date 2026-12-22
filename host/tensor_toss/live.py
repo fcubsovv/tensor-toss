@@ -6,7 +6,7 @@ import sys
 import time
 
 from .device import bmi160, protocol
-from .device.link import Link, LinkError, open_link
+from .device.link import Link, LinkError, LinkTimeout, open_link
 from .device.transport import DEFAULT_BAUD, DEFAULT_UDP_PORT
 
 CSV_HEADER = [
@@ -81,33 +81,50 @@ def run_live(link: Link, stream, args, stats: dict, csv_writer, csv_file) -> Non
     now = time.monotonic()
     last_display = now
     next_display = now + display_period
+    last_packet = now
+    last_recover = now
+    waiting = False
 
     while True:
-        pkt = link.read_packet()
-        if expected_seq is not None and pkt.seq != expected_seq:
-            gap = (pkt.seq - expected_seq) & 0xFFFFFFFF
-            if gap < 0x80000000:
-                stats["lost"] += gap
-        expected_seq = (pkt.seq + 1) & 0xFFFFFFFF
+        try:
+            pkt = link.read_packet(timeout=0.2)
+        except LinkTimeout:
+            pkt = None
+            now = time.monotonic()
+            if not waiting and now - last_packet > 0.5:
+                print("# no data; reconnecting...", flush=True)
+                waiting = True
+            if waiting and now - last_recover >= 0.5:
+                link.recover()
+                last_recover = now
+        if pkt is not None:
+            last_packet = time.monotonic()
+            if waiting:
+                print("# stream resumed", flush=True)
+                waiting = False
+            if expected_seq is not None and pkt.seq != expected_seq:
+                gap = (pkt.seq - expected_seq) & 0xFFFFFFFF
+                if gap < 0x80000000:
+                    stats["lost"] += gap
+            expected_seq = (pkt.seq + 1) & 0xFFFFFFFF
 
-        if pkt.type == protocol.PKT_DATA:
-            samples = stream.samples(pkt)
-            if not samples:
-                continue
-            count_n = len(samples)
-            counts[pkt.sensor] += count_n
-            last_t_us = pkt.t_end_us
-            for t_us, s in samples:
-                if s.acc is not None:
-                    latest_acc[pkt.sensor] = s.acc
-                if s.gyro is not None:
-                    latest_gyro[pkt.sensor] = s.gyro
-                if csv_writer is not None:
-                    a = s.acc or ("", "", "")
-                    g = s.gyro or ("", "", "")
-                    csv_writer.writerow([f"{t_us:.0f}", pkt.sensor, *a, *g])
-        elif pkt.type == protocol.PKT_STOP:
-            return
+            if pkt.type == protocol.PKT_DATA:
+                samples = stream.samples(pkt)
+                if samples:
+                    count_n = len(samples)
+                    counts[pkt.sensor] += count_n
+                    last_t_us = pkt.t_end_us
+                    for t_us, s in samples:
+                        if s.acc is not None:
+                            latest_acc[pkt.sensor] = s.acc
+                        if s.gyro is not None:
+                            latest_gyro[pkt.sensor] = s.gyro
+                        if csv_writer is not None:
+                            a = s.acc or ("", "", "")
+                            g = s.gyro or ("", "", "")
+                            csv_writer.writerow([f"{t_us:.0f}", pkt.sensor, *a, *g])
+            elif pkt.type == protocol.PKT_STOP:
+                return
 
         now = time.monotonic()
         if now < next_display:
@@ -159,18 +176,25 @@ def main(argv: list[str] | None = None) -> int:
     stats = {"lost": 0}
     try:
         with open_link(args) as link:
-            link.stop()  # make sure the firmware is idle
-            if set_cmd is not None:
-                link.command(set_cmd)
-            stream = link.start_stream()
-            print(f"# {link.description}: {bmi160.describe_config(stream.info)}")
             stop_info = None
+            need_stop = False
             try:
-                run_live(link, stream, args, stats, csv_writer, csv_file)
-            except KeyboardInterrupt:
-                pass
+                link.stop()  # make sure the firmware is idle
+                if set_cmd is not None:
+                    link.command(set_cmd)
+                need_stop = True
+                stream = link.start_stream()
+                print(f"# {link.description}: {bmi160.describe_config(stream.info)}")
+                try:
+                    run_live(link, stream, args, stats, csv_writer, csv_file)
+                except KeyboardInterrupt:
+                    pass
             finally:
-                stop_info = link.stop()
+                if need_stop:
+                    try:
+                        stop_info = link.stop()
+                    except (LinkError, OSError) as e:
+                        print(f"# stop failed: {e}", file=sys.stderr)
             if stop_info is not None:
                 print(
                     f"# stop: packets={stop_info.packets_enqueued} "
