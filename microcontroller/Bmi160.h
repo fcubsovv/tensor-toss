@@ -53,7 +53,7 @@ struct Bmi160Config {
   Bmi160Odr       odr        = Bmi160Odr::HZ1600;
   Bmi160GyrFilter gyrFilter  = Bmi160GyrFilter::NORMAL;
 
-  bool            fifoTime   = true;      // добавлять кадр SENSORTIME в FIFO
+  bool            fifoTime   = flase;      // добавлять кадр SENSORTIME в FIFO
 };
 
 // Один отсчёт из регистров, сырые значения АЦП.
@@ -73,7 +73,7 @@ public:
 
   // Сброс, переключение в SPI, проверка CHIP_ID, включение, настройка.
   // false, если датчик не ответил или это не BMI160.
-  bool init(const Bmi160Config& cfg);
+  const Bmi160Config& config() const { return cfg_; }
 
   uint8_t  readChipId();
 

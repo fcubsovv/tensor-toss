@@ -35,6 +35,8 @@
 #define PKT_MAX_PAYLOAD           1024     // размер FIFO BMI160
 #define PKT_CRC_SIZE              2
 
+#define PKT_MAX_SENSORS           3
+
 #pragma pack(push, 1)
 
 struct PacketHeader {
@@ -42,20 +44,28 @@ struct PacketHeader {
   uint8_t  type;         // PKT_TYPE_*
   uint8_t  sensor;       // номер датчика 0..2 или PKT_SENSOR_NONE
   uint32_t seq;          // сквозной номер пакета, начиная с 0
-  uint32_t tStartUs;     // время ESP32 перед чтением FIFO, мкс от начала записи
-  uint32_t tEndUs;       // время ESP32 после чтения FIFO
+  uint32_t tStartUs;     // время ESP32 перед чтением sensorTime, мкс от старта
+  uint32_t tEndUs;       // время ESP32 после чтения sensorTime, мкс от старта
+  uint32_t sensorTime;   // 24-битный SENSORTIME (39.0625 мкс/тик); 0 для START/STOP
   uint16_t payloadLen;
   uint16_t flags;        // PKT_FLAG_*
 };
 
-struct StartPayload {
-  uint8_t  sensorCount;
-  uint8_t  odrCode;          // значение в регистрах BMI160 (0x0C = 1600 Гц)
+struct SensorStartInfo {
+  uint8_t  odrCode;          // код ODR в регистрах BMI160
   uint8_t  accRange;         // значение ACC_RANGE
   uint8_t  gyrRange;         // значение GYR_RANGE
+  uint8_t  reserved;         // запас (заполняется нулём)
   float    accLsbPerG;
   float    gyrLsbPerDps;
-  uint64_t espTimeAtStartUs; // esp_timer в момент старта (абсолютное)
+  uint32_t tEspStartUs;      // относительное время ESP32 в момент старта датчика
+  uint32_t startSensorTime;  // 24-битный SENSORTIME сразу после flushFifo()
+};
+
+struct StartPayload {
+  uint8_t         sensorCount;
+  uint64_t        espTimeAtStartUs; // абсолютное esp_timer в момент старта
+  SensorStartInfo sensors[PKT_MAX_SENSORS];
 };
 
 struct StopPayload {
