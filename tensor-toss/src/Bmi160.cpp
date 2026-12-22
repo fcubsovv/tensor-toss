@@ -1,59 +1,191 @@
 #include "Bmi160.h"
 
-// ============================================================
-//  Публичные методы
-// ============================================================
+float accLsbPerG(AccRange range) {
+  switch (range) {
+    case AccRange::G2:  return BMI160_ACC_LSB_PER_G_2G;
+    case AccRange::G4:  return BMI160_ACC_LSB_PER_G_4G;
+    case AccRange::G8:  return BMI160_ACC_LSB_PER_G_8G;
+    case AccRange::G16: return BMI160_ACC_LSB_PER_G_16G;
+  }
+  return BMI160_ACC_LSB_PER_G_16G;
+}
 
-void Bmi160::prepareCsPin(uint8_t csPin) {
+float gyrLsbPerDps(GyrRange range) {
+  switch (range) {
+    case GyrRange::DPS2000: return BMI160_GYR_LSB_PER_DPS_2000;
+    case GyrRange::DPS1000: return BMI160_GYR_LSB_PER_DPS_1000;
+    case GyrRange::DPS500:  return BMI160_GYR_LSB_PER_DPS_500;
+    case GyrRange::DPS250:  return BMI160_GYR_LSB_PER_DPS_250;
+    case GyrRange::DPS125:  return BMI160_GYR_LSB_PER_DPS_125;
+  }
+  return BMI160_GYR_LSB_PER_DPS_2000;
+}
+
+float odrHz(Odr odr) {
+  switch (odr) {
+    case Odr::HZ25:   return 25.0f;
+    case Odr::HZ50:   return 50.0f;
+    case Odr::HZ100:  return 100.0f;
+    case Odr::HZ200:  return 200.0f;
+    case Odr::HZ400:  return 400.0f;
+    case Odr::HZ800:  return 800.0f;
+    case Odr::HZ1600: return 1600.0f;
+  }
+  return 800.0f;
+}
+
+static bool parseOdr(const char* s, Odr& out) {
+  if (strcmp(s, "25") == 0)   { out = Odr::HZ25;   return true; }
+  if (strcmp(s, "50") == 0)   { out = Odr::HZ50;   return true; }
+  if (strcmp(s, "100") == 0)  { out = Odr::HZ100;  return true; }
+  if (strcmp(s, "200") == 0)  { out = Odr::HZ200;  return true; }
+  if (strcmp(s, "400") == 0)  { out = Odr::HZ400;  return true; }
+  if (strcmp(s, "800") == 0)  { out = Odr::HZ800;  return true; }
+  if (strcmp(s, "1600") == 0) { out = Odr::HZ1600; return true; }
+  return false;
+}
+
+static bool parseAccRange(const char* s, AccRange& out) {
+  if (strcmp(s, "2g") == 0)  { out = AccRange::G2;  return true; }
+  if (strcmp(s, "4g") == 0)  { out = AccRange::G4;  return true; }
+  if (strcmp(s, "8g") == 0)  { out = AccRange::G8;  return true; }
+  if (strcmp(s, "16g") == 0) { out = AccRange::G16; return true; }
+  return false;
+}
+
+static bool parseGyrRange(const char* s, GyrRange& out) {
+  if (strcmp(s, "125dps") == 0)  { out = GyrRange::DPS125;  return true; }
+  if (strcmp(s, "250dps") == 0)  { out = GyrRange::DPS250;  return true; }
+  if (strcmp(s, "500dps") == 0)  { out = GyrRange::DPS500;  return true; }
+  if (strcmp(s, "1000dps") == 0) { out = GyrRange::DPS1000; return true; }
+  if (strcmp(s, "2000dps") == 0) { out = GyrRange::DPS2000; return true; }
+  return false;
+}
+
+static bool parseFilter(const char* s, Filter& out) {
+  if (strcmp(s, "osr4") == 0)   { out = Filter::OSR4;   return true; }
+  if (strcmp(s, "osr2") == 0)   { out = Filter::OSR2;   return true; }
+  if (strcmp(s, "normal") == 0) { out = Filter::NORMAL; return true; }
+  return false;
+}
+
+static const char* accRangeName(AccRange r) {
+  switch (r) {
+    case AccRange::G2:  return "2g";
+    case AccRange::G4:  return "4g";
+    case AccRange::G8:  return "8g";
+    case AccRange::G16: return "16g";
+  }
+  return "?";
+}
+
+static const char* gyrRangeName(GyrRange r) {
+  switch (r) {
+    case GyrRange::DPS2000: return "2000dps";
+    case GyrRange::DPS1000: return "1000dps";
+    case GyrRange::DPS500:  return "500dps";
+    case GyrRange::DPS250:  return "250dps";
+    case GyrRange::DPS125:  return "125dps";
+  }
+  return "?";
+}
+
+static const char* filterName(Filter f) {
+  switch (f) {
+    case Filter::OSR4:   return "osr4";
+    case Filter::OSR2:   return "osr2";
+    case Filter::NORMAL: return "normal";
+  }
+  return "?";
+}
+
+String formatSensorConfig(const SensorConfig& cfg) {
+  String s;
+  s.reserve(96);
+  s += "odr=";
+  s += String((unsigned)odrHz(cfg.odr));
+  s += " acc=";
+  s += accRangeName(cfg.accRange);
+  s += " gyr=";
+  s += gyrRangeName(cfg.gyrRange);
+  s += " acc_filter=";
+  s += filterName(cfg.accFilter);
+  s += " gyr_filter=";
+  s += filterName(cfg.gyrFilter);
+  s += " fifo_time=";
+  s += cfg.fifoTime ? "1" : "0";
+  return s;
+}
+
+bool applyConfigToken(SensorConfig& cfg, const char* key, const char* value) {
+  if (strcmp(key, "odr") == 0)        return parseOdr(value, cfg.odr);
+  if (strcmp(key, "acc") == 0)        return parseAccRange(value, cfg.accRange);
+  if (strcmp(key, "gyr") == 0)        return parseGyrRange(value, cfg.gyrRange);
+  if (strcmp(key, "acc_filter") == 0) return parseFilter(value, cfg.accFilter);
+  if (strcmp(key, "gyr_filter") == 0) return parseFilter(value, cfg.gyrFilter);
+  if (strcmp(key, "fifo_time") == 0) {
+    if (strcmp(value, "0") == 0) { cfg.fifoTime = false; return true; }
+    if (strcmp(value, "1") == 0) { cfg.fifoTime = true;  return true; }
+    return false;
+  }
+  return false;
+}
+
+void Bmi160::prepareCs(uint8_t csPin) {
   pinMode(csPin, OUTPUT);
   digitalWrite(csPin, HIGH);
 }
 
-bool Bmi160::init(const Bmi160Config& cfg) {
-  cfg_   = cfg;
-  ready_ = false;
+bool Bmi160::begin(SPIClass& spi, uint8_t csPin, uint32_t spiClockHz, const SensorConfig& cfg) {
+  spi_ = &spi;
+  csPin_ = csPin;
+  spiClockHz_ = spiClockHz;
+  cfg_ = cfg;
 
-  if (cfg_.spi == nullptr) return false;
-  prepareCsPin(cfg_.csPin);
+  prepareCs(csPin_);
 
-  // 1. Сброс
+  // Standard Bosch sequence: soft reset, then dummy read of 0x7F to switch to SPI.
   writeReg(BMI160_REG_CMD, BMI160_CMD_SOFT_RESET);
   delay(BMI160_DELAY_SOFT_RESET_MS);
-
-  // 2. Фиктивное чтение переключает интерфейс в SPI (после сброса это обязательно)
   readReg(BMI160_REG_SPI_DUMMY);
+  delay(BMI160_DELAY_SPI_MODE_MS);
 
-  // 3. Это точно BMI160?
   if (readChipId() != BMI160_CHIP_ID_VALUE) return false;
 
-  // 4. Включение акселерометра и гироскопа
   writeReg(BMI160_REG_CMD, BMI160_CMD_ACC_NORMAL);
   delay(BMI160_DELAY_ACC_START_MS);
   writeReg(BMI160_REG_CMD, BMI160_CMD_GYR_NORMAL);
   delay(BMI160_DELAY_GYR_START_MS);
 
-  // 5. Диапазоны, частота выдачи, фильтры
-  const uint8_t odr = static_cast<uint8_t>(cfg_.odr);
+  return applyConfig(cfg_);
+}
 
+bool Bmi160::applyConfig(const SensorConfig& cfg) {
+  cfg_ = cfg;
+  const uint8_t odr = static_cast<uint8_t>(cfg.odr);
   const uint8_t accConf =
-      (BMI160_ACC_BWP_NORMAL << BMI160_ACC_BWP_SHIFT) | odr;
+      (static_cast<uint8_t>(cfg.accFilter) << BMI160_ACC_BWP_SHIFT) | odr;
   const uint8_t gyrConf =
-      (static_cast<uint8_t>(cfg_.gyrFilter) << BMI160_GYR_BWP_SHIFT) | odr;
-
-  writeReg(BMI160_REG_ACC_RANGE, static_cast<uint8_t>(cfg_.accRange));
-  writeReg(BMI160_REG_GYR_RANGE, static_cast<uint8_t>(cfg_.gyrRange));
-  writeReg(BMI160_REG_ACC_CONF,  accConf);
-  writeReg(BMI160_REG_GYR_CONF,  gyrConf);
-
-  // 6. FIFO: очистка и выбор, что в него писать
-  flushFifo();
-
+      (static_cast<uint8_t>(cfg.gyrFilter) << BMI160_GYR_BWP_SHIFT) | odr;
   uint8_t fifoCfg = BMI160_FIFO_GYR_EN | BMI160_FIFO_ACC_EN | BMI160_FIFO_HEADER_EN;
-  if (cfg_.fifoTime) fifoCfg |= BMI160_FIFO_TIME_EN;
+  if (cfg.fifoTime) fifoCfg |= BMI160_FIFO_TIME_EN;
+
+  writeReg(BMI160_REG_ACC_RANGE, static_cast<uint8_t>(cfg.accRange));
+  writeReg(BMI160_REG_GYR_RANGE, static_cast<uint8_t>(cfg.gyrRange));
+  writeReg(BMI160_REG_ACC_CONF, accConf);
+  writeReg(BMI160_REG_GYR_CONF, gyrConf);
   writeReg(BMI160_REG_FIFO_CONFIG_1, fifoCfg);
 
-  ready_ = true;
-  return true;
+  // Readback verifies that every SPI line is alive and the config really stuck.
+  const bool ok =
+      readReg(BMI160_REG_ACC_RANGE) == static_cast<uint8_t>(cfg.accRange) &&
+      readReg(BMI160_REG_GYR_RANGE) == static_cast<uint8_t>(cfg.gyrRange) &&
+      readReg(BMI160_REG_ACC_CONF) == accConf &&
+      readReg(BMI160_REG_GYR_CONF) == gyrConf &&
+      readReg(BMI160_REG_FIFO_CONFIG_1) == fifoCfg;
+
+  flushFifo();
+  return ok;
 }
 
 uint8_t Bmi160::readChipId() {
@@ -65,18 +197,12 @@ void Bmi160::flushFifo() {
   delay(BMI160_DELAY_FIFO_FLUSH_MS);
 }
 
-uint16_t Bmi160::fifoLength() {
+size_t Bmi160::readFifo(uint8_t* buf, size_t maxLen) {
   uint8_t b[2];
   readRegs(BMI160_REG_FIFO_LENGTH, b, sizeof(b));
-  return (b[0] | (b[1] << 8)) & BMI160_FIFO_LENGTH_MASK;
-}
-
-size_t Bmi160::readFifo(uint8_t* buf, size_t maxLen) {
-  size_t n = fifoLength();
+  size_t n = (b[0] | (b[1] << 8)) & BMI160_FIFO_LENGTH_MASK;
   if (n > maxLen) n = maxLen;
   if (n == 0) return 0;
-
-  // Адрес FIFO_DATA не увеличивается: все байты читаются из него подряд
   readRegs(BMI160_REG_FIFO_DATA, buf, n);
   return n;
 }
@@ -87,69 +213,29 @@ uint32_t Bmi160::readSensorTime() {
   return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16);
 }
 
-bool Bmi160::readRaw(Bmi160RawSample& out) {
-  if (!ready_) return false;
-
-  // Гироскоп идёт первым (0x0C), акселерометр сразу за ним (0x12): один блок
-  uint8_t b[12];
-  readRegs(BMI160_REG_DATA_GYR, b, sizeof(b));
-
-  out.gx = (int16_t)(b[0]  | (b[1]  << 8));
-  out.gy = (int16_t)(b[2]  | (b[3]  << 8));
-  out.gz = (int16_t)(b[4]  | (b[5]  << 8));
-  out.ax = (int16_t)(b[6]  | (b[7]  << 8));
-  out.ay = (int16_t)(b[8]  | (b[9]  << 8));
-  out.az = (int16_t)(b[10] | (b[11] << 8));
-  return true;
-}
-
-float Bmi160::accLsbPerG() const {
-  switch (cfg_.accRange) {
-    case Bmi160AccRange::G2:  return BMI160_ACC_LSB_PER_G_2G;
-    case Bmi160AccRange::G4:  return BMI160_ACC_LSB_PER_G_4G;
-    case Bmi160AccRange::G8:  return BMI160_ACC_LSB_PER_G_8G;
-    case Bmi160AccRange::G16: return BMI160_ACC_LSB_PER_G_16G;
-  }
-  return BMI160_ACC_LSB_PER_G_16G;
-}
-
-float Bmi160::gyrLsbPerDps() const {
-  switch (cfg_.gyrRange) {
-    case Bmi160GyrRange::DPS2000: return BMI160_GYR_LSB_PER_DPS_2000;
-    case Bmi160GyrRange::DPS1000: return BMI160_GYR_LSB_PER_DPS_1000;
-    case Bmi160GyrRange::DPS500:  return BMI160_GYR_LSB_PER_DPS_500;
-    case Bmi160GyrRange::DPS250:  return BMI160_GYR_LSB_PER_DPS_250;
-    case Bmi160GyrRange::DPS125:  return BMI160_GYR_LSB_PER_DPS_125;
-  }
-  return BMI160_GYR_LSB_PER_DPS_2000;
-}
-
-// ============================================================
-//  Низкоуровневый обмен по SPI (приватные методы)
-// ============================================================
-
 void Bmi160::writeReg(uint8_t reg, uint8_t value) {
-  cfg_.spi->beginTransaction(SPISettings(cfg_.spiClockHz, MSBFIRST, BMI160_SPI_MODE));
-  digitalWrite(cfg_.csPin, LOW);
-  cfg_.spi->transfer(reg & BMI160_SPI_ADDR_MASK);
-  cfg_.spi->transfer(value);
-  digitalWrite(cfg_.csPin, HIGH);
-  cfg_.spi->endTransaction();
+  spi_->beginTransaction(SPISettings(spiClockHz_, MSBFIRST, BMI160_SPI_MODE));
+  digitalWrite(csPin_, LOW);
+  spi_->transfer(reg & BMI160_SPI_ADDR_MASK);
+  spi_->transfer(value);
+  digitalWrite(csPin_, HIGH);
+  spi_->endTransaction();
   delayMicroseconds(BMI160_DELAY_AFTER_WRITE_US);
 }
 
 uint8_t Bmi160::readReg(uint8_t reg) {
-  uint8_t value;
+  uint8_t value = 0;
   readRegs(reg, &value, 1);
   return value;
 }
 
 void Bmi160::readRegs(uint8_t reg, uint8_t* buf, size_t len) {
-  cfg_.spi->beginTransaction(SPISettings(cfg_.spiClockHz, MSBFIRST, BMI160_SPI_MODE));
-  digitalWrite(cfg_.csPin, LOW);
-  cfg_.spi->transfer(reg | BMI160_SPI_READ_BIT);
-  memset(buf, 0, len);                 // нули уходят в датчик, ответ записывается на их место
-  cfg_.spi->transfer(buf, len);
-  digitalWrite(cfg_.csPin, HIGH);
-  cfg_.spi->endTransaction();
+  if (len == 0) return;
+  spi_->beginTransaction(SPISettings(spiClockHz_, MSBFIRST, BMI160_SPI_MODE));
+  digitalWrite(csPin_, LOW);
+  spi_->transfer(reg | BMI160_SPI_READ_BIT);
+  memset(buf, 0, len);
+  spi_->transfer(buf, len);
+  digitalWrite(csPin_, HIGH);
+  spi_->endTransaction();
 }
