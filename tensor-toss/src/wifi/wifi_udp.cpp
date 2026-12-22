@@ -23,7 +23,6 @@ bool WifiUdp::bindSocketLocked() {
   if (socketBound_) return true;
   if (udp_.begin(port_) == 0) return false;
   socketBound_ = true;
-  socketDirty_ = false;
   return true;
 }
 
@@ -38,9 +37,9 @@ void WifiUdp::maintain() {
       xSemaphoreTake(udpMutex_, portMAX_DELAY);
       udp_.stop();
       socketBound_ = false;
-      socketDirty_ = false;
       xSemaphoreGive(udpMutex_);
       lastReconnectMs_ = now;
+      lastBindAttemptMs_ = 0;
       Serial.println("# wifi lost; reconnecting");
     }
     if (now - lastReconnectMs_ >= reconnectIntervalMs_) {
@@ -50,38 +49,28 @@ void WifiUdp::maintain() {
     return;
   }
 
-  const bool needBind = !ready_ || socketDirty_;
-  if (needBind) {
-    if (!ready_ && lastBindAttemptMs_ != 0 &&
+  if (!ready_) {
+    if (lastBindAttemptMs_ != 0 &&
         now - lastBindAttemptMs_ < reconnectIntervalMs_) {
       return;
     }
     lastBindAttemptMs_ = now;
     xSemaphoreTake(udpMutex_, portMAX_DELAY);
-    if (socketBound_ && (socketDirty_ || !ready_)) {
+    if (socketBound_) {
       udp_.stop();
       socketBound_ = false;
     }
     const bool bound = bindSocketLocked();
     xSemaphoreGive(udpMutex_);
-    if (!bound) {
-      ready_ = false;
-      return;
-    }
+    if (!bound) return;
 
     const IPAddress ip = WiFi.localIP();
-    if (!ready_) {
-      ready_ = true;
-      lastIp_ = ip;
-      Serial.print("# wifi ready: ");
-      Serial.print(ip.toString());
-      Serial.print(" port ");
-      Serial.println(port_);
-    } else if (ip != lastIp_) {
-      lastIp_ = ip;
-      Serial.print("# wifi ip: ");
-      Serial.println(ip.toString());
-    }
+    ready_ = true;
+    lastIp_ = ip;
+    Serial.print("# wifi ready: ");
+    Serial.print(ip.toString());
+    Serial.print(" port ");
+    Serial.println(port_);
     return;
   }
 
@@ -120,18 +109,18 @@ int WifiUdp::poll(char* buf, size_t maxLen) {
 bool WifiUdp::sendLocked(IPAddress ip, uint16_t port, const uint8_t* data,
                          size_t len) {
   if (!udp_.beginPacket(ip, port)) return false;
-  udp_.write(data, len);
+  if (udp_.write(data, len) != len) return false;
   return udp_.endPacket() != 0;
 }
 
 bool WifiUdp::send(const uint8_t* data, size_t len) {
   if (!ready_ || WiFi.status() != WL_CONNECTED) return false;
   xSemaphoreTake(udpMutex_, portMAX_DELAY);
-  bool ok = false;
-  if (ready_ && socketBound_ && hasPeer_) {
-    ok = sendLocked(peerIp_, peerPort_, data, len);
-    if (!ok) socketDirty_ = true;
-  }
+  // A failed send (usually lwIP TX buffer pressure) is retried by the caller.
+  // Keep the socket: tearing it down here would drop queued traffic and make
+  // congestion worse. Reconnects rebuild the socket when WiFi actually drops.
+  const bool ok = ready_ && socketBound_ && hasPeer_ &&
+                  sendLocked(peerIp_, peerPort_, data, len);
   xSemaphoreGive(udpMutex_);
   return ok;
 }

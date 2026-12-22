@@ -13,7 +13,8 @@ constexpr uint32_t kIdlePollMs = 5;
 constexpr uint32_t kControlWaitMs = 100;
 constexpr uint32_t kDrainTimeoutMs = 30000;
 constexpr uint32_t kAbortTimeoutMs = 1000;
-constexpr uint32_t kSendRetryMs = 5;
+// One tick: transient TX-buffer pressure must not stretch a 20 ms batch.
+constexpr uint32_t kSendRetryMs = 1;
 
 StartPayload makeStartPayload(uint8_t sensorCount, const SensorConfig& sensor) {
   StartPayload sp{};

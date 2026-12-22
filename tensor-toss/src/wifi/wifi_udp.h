@@ -45,7 +45,6 @@ private:
   bool enabled_ = false;
   bool socketBound_ = false;
   volatile bool ready_ = false;
-  volatile bool socketDirty_ = false;
 };
 
 // Print that buffers one text reply and sends it as a single UDP datagram.
