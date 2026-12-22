@@ -14,7 +14,9 @@ BMI160 datasheet noise densities and critical damping:
 At rest the gyroscope directly measures its own bias (zero angular rate
 update, ZARU). A stationary window gives the mean rate and its spread; when
 the body is at rest the bias is pulled smoothly towards that mean. Calibration
-uses the same window mean instead of a single noisy sample.
+uses the same window mean: it only requires a quiet window (low spread), not
+a zero gyro mean or |a| = g, because the window mean becomes the bias and the
+accelerometer offset.
 
 Conventions:
   sensor frame = BMI160 axes
@@ -53,15 +55,21 @@ KI = KP * KP / 4.0                     # 1/s^2
 
 # The accelerometer is trusted as a gravity direction only within this many
 # standard deviations of |a| = g; sigma follows from the datasheet noise
-# density and the Nyquist bandwidth (ODR / 2).
+# density and the Nyquist bandwidth (ODR / 2). Real sensors also have a
+# zero-g offset that single-pose calibration cannot fully remove, so the
+# gate never becomes tighter than 10% of g.
 _GATE_SIGMAS = 3.0
+_ACC_GATE_FRACTION = 0.10
 
 # Calibration means and rest statistics use the last half second of samples.
 _WINDOW_S = 0.5
-# Rest means angular rate below 0.5 deg/s and sample spread consistent with
-# the datasheet noise. Slower rotations are indistinguishable from bias.
+# At rest the mean angular rate must stay within this distance of the current
+# bias estimate. Slower rotations are indistinguishable from bias drift.
 _REST_GYRO_MAX_RAD_S = math.radians(0.5)
 _REST_STD_SIGMAS = 5.0
+# Reject obviously broken accelerometer readings during calibration.
+_CALIB_ACC_MIN_G = 0.5
+_CALIB_ACC_MAX_G = 1.5
 # First-order time constant of the stationary gyro-bias update.
 _BIAS_TAU_S = 1.0
 # A gap longer than this starts a fresh window (e.g. after a dropped link).
@@ -138,7 +146,10 @@ class AttitudeEstimator:
 
     def __init__(self, odr_hz):
         sigma_acc = _ACC_NOISE_G * G0 * math.sqrt(odr_hz / 2.0)
-        self.acc_gate = _GATE_SIGMAS * sigma_acc
+        self.acc_gate = max(
+            _GATE_SIGMAS * sigma_acc,
+            _ACC_GATE_FRACTION * G0,
+        )
         self._rest_acc_std = _REST_STD_SIGMAS * sigma_acc
         self._rest_gyro_std = (
             _REST_STD_SIGMAS * _GYRO_NOISE_RAD_S * math.sqrt(odr_hz / 2.0)
@@ -163,28 +174,38 @@ class AttitudeEstimator:
     def has_samples(self):
         return self._window.count > 0
 
+    def _window_steady(self):
+        """True when sample spread is consistent with sensor noise."""
+        w = self._window
+        if w.count < 2:
+            return False
+        return (
+            w.std_gyro() <= self._rest_gyro_std
+            and w.std_acc() <= self._rest_acc_std
+        )
+
     @property
     def is_resting(self):
         w = self._window
-        if not w.full:
+        if not w.full or not self._window_steady():
             return False
-        if norm(w.mean_gyro()) > _REST_GYRO_MAX_RAD_S:
+        gyro_delta = sub(w.mean_gyro(), self.gyro_bias)
+        if norm(gyro_delta) > _REST_GYRO_MAX_RAD_S:
             return False
-        if w.std_gyro() > self._rest_gyro_std:
-            return False
-        if w.std_acc() > self._rest_acc_std:
-            return False
-        return abs(norm(w.mean_acc()) - G0) <= self.acc_gate
+        a = sub(w.mean_acc(), self.acc_bias)
+        return abs(norm(a) - G0) <= self.acc_gate
 
     def calibrate(self):
-        """Align the window-averaged up vector with +Z, gravity -Z."""
-        if not self._window.count:
-            return False
-        if self._window.full and not self.is_resting:
+        """Align the window-averaged up vector with +Z, gravity -Z.
+
+        The window mean gyro rate becomes the bias and the mean accelerometer
+        vector defines up; its magnitude offset is stored in acc_bias.
+        """
+        if not self._window_steady():
             return False
         acc = self._window.mean_acc()
         n = norm(acc)
-        if n == 0.0:
+        if not (_CALIB_ACC_MIN_G * G0 <= n <= _CALIB_ACC_MAX_G * G0):
             return False
         u = scale(acc, 1.0 / n)
         self.q = quat_from_two_vectors(u, _WORLD_UP)
