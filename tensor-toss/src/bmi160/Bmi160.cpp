@@ -1,5 +1,9 @@
 #include "Bmi160.h"
 
+// ============================================================
+//  Публичные методы
+// ============================================================
+
 void Bmi160::prepareCs(uint8_t csPin) {
   pinMode(csPin, OUTPUT);
   digitalWrite(csPin, HIGH);
@@ -14,19 +18,24 @@ bool Bmi160::begin(SPIClass& spi, uint8_t csPin, uint32_t spiClockHz,
 
   prepareCs(csPin_);
 
-  // Standard Bosch sequence: soft reset, then dummy read of 0x7F to switch to SPI.
+  // 1. Сброс
   writeReg(BMI160_REG_CMD, BMI160_CMD_SOFT_RESET);
   delay(BMI160_DELAY_SOFT_RESET_MS);
+
+  // 2. Фиктивное чтение переключает интерфейс в SPI (после сброса это обязательно)
   readReg(BMI160_REG_SPI_DUMMY);
   delay(BMI160_DELAY_SPI_MODE_MS);
 
+  // 3. Это точно BMI160?
   if (readChipId() != BMI160_CHIP_ID_VALUE) return false;
 
+  // 4. Включение акселерометра и гироскопа
   writeReg(BMI160_REG_CMD, BMI160_CMD_ACC_NORMAL);
   delay(BMI160_DELAY_ACC_START_MS);
   writeReg(BMI160_REG_CMD, BMI160_CMD_GYR_NORMAL);
   delay(BMI160_DELAY_GYR_START_MS);
 
+  // 5. Диапазоны, частота выдачи, фильтры
   return applyConfig(cfg_);
 }
 
@@ -91,6 +100,8 @@ size_t Bmi160::readFifo(uint8_t* buf, size_t maxLen) {
   size_t n = (b[0] | (b[1] << 8)) & BMI160_FIFO_LENGTH_MASK;
   if (n > maxLen) n = maxLen;
   if (n == 0) return 0;
+
+  // Адрес FIFO_DATA не увеличивается: все байты читаются из него подряд
   readRegs(BMI160_REG_FIFO_DATA, buf, n);
   return n;
 }
@@ -100,6 +111,10 @@ uint32_t Bmi160::readSensorTime() {
   readRegs(BMI160_REG_SENSORTIME, b, sizeof(b));
   return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16);
 }
+
+// ============================================================
+//  Низкоуровневый обмен по SPI (приватные методы)
+// ============================================================
 
 void Bmi160::writeReg(uint8_t reg, uint8_t value) {
   spi_->beginTransaction(SPISettings(spiClockHz_, MSBFIRST, BMI160_SPI_MODE));
@@ -131,7 +146,7 @@ void Bmi160::readRegsAt(uint8_t reg, uint8_t* buf, size_t len,
   spi_->beginTransaction(SPISettings(clockHz, MSBFIRST, BMI160_SPI_MODE));
   digitalWrite(csPin_, LOW);
   spi_->transfer(reg | BMI160_SPI_READ_BIT);
-  memset(buf, 0, len);
+  memset(buf, 0, len);                 // нули уходят в датчик, ответ записывается на их место
   spi_->transfer(buf, len);
   digitalWrite(csPin_, HIGH);
   spi_->endTransaction();

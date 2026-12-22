@@ -1,18 +1,22 @@
 #pragma once
 
-// BMI160 register map (only what this firmware uses).
+// ============================================================
+//  Регистры и константы BMI160 (только то, что нужно классу Bmi160).
+//  Значения собраны по даташиту; перед использованием сверьте
+//  биты ACC_CONF, GYR_CONF и FIFO_CONFIG_1 с вашей ревизией.
+// ============================================================
 
 #define BMI160_BIT(n)                 (1u << (n))
 
-// SPI: bit 7 of the address byte selects read/write, address uses bits 6:0.
+// --- SPI ---
 #define BMI160_SPI_MODE               SPI_MODE0
-#define BMI160_SPI_READ_BIT           BMI160_BIT(7)
+#define BMI160_SPI_READ_BIT           BMI160_BIT(7)   // старший бит адреса: 1 = чтение
 #define BMI160_SPI_ADDR_MASK          0x7F
 
-// Registers
+// --- Адреса регистров ---
 #define BMI160_REG_CHIP_ID            0x00
-#define BMI160_REG_SENSORTIME         0x18   // 3 bytes, 39.0625 us per tick
-#define BMI160_REG_FIFO_LENGTH        0x22   // 2 bytes, 11-bit byte count
+#define BMI160_REG_SENSORTIME         0x18   // 3 байта, 39.0625 мкс/тик
+#define BMI160_REG_FIFO_LENGTH        0x22   // 2 байта, 11 бит
 #define BMI160_REG_FIFO_DATA          0x24
 #define BMI160_REG_ACC_CONF           0x40
 #define BMI160_REG_ACC_RANGE          0x41
@@ -20,30 +24,31 @@
 #define BMI160_REG_GYR_RANGE          0x43
 #define BMI160_REG_FIFO_CONFIG_1      0x47
 #define BMI160_REG_CMD                0x7E
-#define BMI160_REG_SPI_DUMMY          0x7F
+#define BMI160_REG_SPI_DUMMY          0x7F   // фиктивное чтение переключает чип в SPI
 
+// --- CHIP_ID ---
 #define BMI160_CHIP_ID_VALUE          0xD1
 
-// Commands (CMD register)
+// --- Команды в регистр CMD ---
 #define BMI160_CMD_ACC_NORMAL         0x11
 #define BMI160_CMD_GYR_NORMAL         0x15
 #define BMI160_CMD_FIFO_FLUSH         0xB0
 #define BMI160_CMD_SOFT_RESET         0xB6
 
-// Accelerometer range (ACC_RANGE)
+// --- Диапазон акселерометра (ACC_RANGE) ---
 #define BMI160_ACC_RANGE_2G           0x03
 #define BMI160_ACC_RANGE_4G           0x05
 #define BMI160_ACC_RANGE_8G           0x08
 #define BMI160_ACC_RANGE_16G          0x0C
 
-// Gyroscope range (GYR_RANGE)
+// --- Диапазон гироскопа (GYR_RANGE) ---
 #define BMI160_GYR_RANGE_2000DPS      0x00
 #define BMI160_GYR_RANGE_1000DPS      0x01
 #define BMI160_GYR_RANGE_500DPS       0x02
 #define BMI160_GYR_RANGE_250DPS       0x03
 #define BMI160_GYR_RANGE_125DPS       0x04
 
-// ODR codes (bits [3:0] in ACC_CONF / GYR_CONF)
+// --- Частота выдачи ODR (биты [3:0] в ACC_CONF и GYR_CONF) ---
 #define BMI160_ODR_25HZ               0x06
 #define BMI160_ODR_50HZ               0x07
 #define BMI160_ODR_100HZ              0x08
@@ -52,22 +57,23 @@
 #define BMI160_ODR_800HZ              0x0B
 #define BMI160_ODR_1600HZ             0x0C
 
-// Filter bandwidth codes (BWP fields)
+// --- Режим фильтра ---
 #define BMI160_BWP_OSR4               0x00
 #define BMI160_BWP_OSR2               0x01
 #define BMI160_BWP_NORMAL             0x02
-#define BMI160_ACC_BWP_SHIFT          4      // ACC_CONF bits [6:4]
-#define BMI160_GYR_BWP_SHIFT          4      // GYR_CONF bits [5:4]
+#define BMI160_ACC_BWP_SHIFT          4      // биты [6:4] в ACC_CONF
+#define BMI160_GYR_BWP_SHIFT          4      // биты [5:4] в GYR_CONF
 
-// FIFO_CONFIG_1 bits
+// --- Биты FIFO_CONFIG_1 ---
 #define BMI160_FIFO_GYR_EN            BMI160_BIT(7)
 #define BMI160_FIFO_ACC_EN            BMI160_BIT(6)
 #define BMI160_FIFO_HEADER_EN         BMI160_BIT(4)
 #define BMI160_FIFO_TIME_EN           BMI160_BIT(1)
 
+// --- Маски ---
 #define BMI160_FIFO_LENGTH_MASK       0x07FF
 
-// Sensitivity
+// --- Чувствительность (LSB на единицу) ---
 #define BMI160_ACC_LSB_PER_G_2G       16384.0f
 #define BMI160_ACC_LSB_PER_G_4G       8192.0f
 #define BMI160_ACC_LSB_PER_G_8G       4096.0f
@@ -79,10 +85,10 @@
 #define BMI160_GYR_LSB_PER_DPS_250    131.2f
 #define BMI160_GYR_LSB_PER_DPS_125    262.4f
 
-// Delays
+// --- Паузы ---
 #define BMI160_DELAY_SOFT_RESET_MS    100
-#define BMI160_DELAY_SPI_MODE_MS      10
+#define BMI160_DELAY_SPI_MODE_MS      10     // пауза после переключения в SPI
 #define BMI160_DELAY_ACC_START_MS     5
-#define BMI160_DELAY_GYR_START_MS     80
+#define BMI160_DELAY_GYR_START_MS     80     // гироскопу нужно около 55 мс
 #define BMI160_DELAY_FIFO_FLUSH_MS    1
 #define BMI160_DELAY_AFTER_WRITE_US   5

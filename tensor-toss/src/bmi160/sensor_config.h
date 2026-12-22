@@ -3,6 +3,10 @@
 #include <Arduino.h>
 #include "bmi160_regs.h"
 
+// ============================================================
+//  Режимы работы. Значения совпадают с содержимым регистров,
+//  поэтому в коде их можно писать по смыслу, а не числами.
+// ============================================================
 enum class AccRange : uint8_t {
   G2  = BMI160_ACC_RANGE_2G,
   G4  = BMI160_ACC_RANGE_4G,
@@ -34,14 +38,17 @@ enum class Filter : uint8_t {
   NORMAL = BMI160_BWP_NORMAL,
 };
 
-// Runtime-configurable sensor settings (shared by all sensors).
+// ============================================================
+//  Всё, что датчик знает о режиме работы: диапазоны, ODR и фильтры.
+//  Настройки общие для всех трёх датчиков.
+// ============================================================
 struct SensorConfig {
   AccRange accRange  = AccRange::G16;
   GyrRange gyrRange  = GyrRange::DPS2000;
   Odr      odr       = Odr::HZ800;
   Filter   accFilter = Filter::NORMAL;
   Filter   gyrFilter = Filter::NORMAL;
-  bool     fifoTime  = false;
+  bool     fifoTime  = false;      // добавлять кадр SENSORTIME в FIFO
 };
 
 float accLsbPerG(AccRange range);
