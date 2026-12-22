@@ -59,13 +59,9 @@ class SerialTransport(Transport):
     def __init__(self, port: str | None = None, baud: int = DEFAULT_BAUD):
         self.port = port or find_port()
         self.baud = baud
+        # Keep pyserial's default DTR/RTS state: on the CH340 ESP32 board
+        # clearing both lines resets the chip and drops the stream.
         self.ser = serial.Serial(self.port, baud, timeout=0.05)
-        # ESP32 auto-reset boards hold the chip in reset while DTR/RTS are asserted.
-        try:
-            self.ser.dtr = False
-            self.ser.rts = False
-        except OSError:
-            pass
         self.description = f"{self.port} @ {self.baud}"
 
     def write(self, data: bytes) -> None:
