@@ -12,9 +12,10 @@ BMI160 datasheet noise densities and critical damping:
        (critically damped gyro-bias observer: s^2 + kp*s + ki = 0)
 
 Conventions:
-  body frame  = BMI160 axes
-  world frame = Z up; at rest accelerometer reads +g along +Z, gravity is -Z
-  quaternion  = (w, x, y, z), maps body vectors to world vectors
+  sensor frame = BMI160 axes
+  world frame  = Z up; at rest accelerometer reads +g along +Z, gravity is -Z
+  quaternion   = (w, x, y, z), maps sensor vectors to world vectors
+  body frame   = model frame, calibrated by calibrate_body_flat()
 """
 
 import math
@@ -58,6 +59,8 @@ class AttitudeEstimator:
         self.acc_gate = _GATE_SIGMAS * sigma_acc
 
         self.q = (1.0, 0.0, 0.0, 0.0)
+        self.body_offset = (1.0, 0.0, 0.0, 0.0)
+        self.body_calibrated = False
         self.gyro_bias = (0.0, 0.0, 0.0)
         self.acc_bias = (0.0, 0.0, 0.0)
         self.acc_body = (0.0, 0.0, 0.0)
@@ -78,11 +81,30 @@ class AttitudeEstimator:
             return False
         u = scale(self._latest_acc, 1.0 / n)
         self.q = quat_from_two_vectors(u, _WORLD_UP)
+        self.body_offset = (1.0, 0.0, 0.0, 0.0)
+        self.body_calibrated = False
         self.acc_bias = sub(self._latest_acc, scale(u, G0))
         self.gyro_bias = self._latest_gyro
         self.linear_acc_world = (0.0, 0.0, 0.0)
         self.calibrated = True
         return True
+
+    def calibrate_body_flat(self):
+        """Use the current rest pose as the body's flat-on-table reference.
+
+        The model's flat face is treated as lying on the table at calibration;
+        from then on the body model rotates relative to that reference pose.
+        """
+        if not self.calibrate():
+            return False
+        self.body_offset = quat_conj(self.q)
+        self.body_calibrated = True
+        return True
+
+    @property
+    def q_body(self):
+        """Body/model orientation in world; equals q until body-calibrated."""
+        return quat_mul(self.q, self.body_offset)
 
     def update(self, t_us, acc, gyro):
         if acc is None or gyro is None:

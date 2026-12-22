@@ -51,6 +51,11 @@ class App:
             bg="#2a3a48", fg="#ffffff", activebackground="#3a5062",
             activeforeground="#ffffff", relief=tk.FLAT, padx=10,
         ).pack(side=tk.LEFT, padx=(16, 8))
+        tk.Button(
+            top, text="Calibrate body (flat)", command=self._calibrate_body,
+            bg="#2a3a48", fg="#ffffff", activebackground="#3a5062",
+            activeforeground="#ffffff", relief=tk.FLAT, padx=10,
+        ).pack(side=tk.LEFT, padx=(0, 8))
         self.status_var = tk.StringVar(value="connecting...")
         tk.Label(top, textvariable=self.status_var, bg="#161f27", fg="#9fb3c8",
                  anchor=tk.W).pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -77,22 +82,36 @@ class App:
     def _select_sensor(self):
         self.sensor = self.sensor_var.get()
 
-    def _calibrate(self):
+    def _calibrate_selected(self, body_flat):
         if self.sensor >= len(self.estimators):
             self.status_var.set("no data yet")
             return
         est = self.estimators[self.sensor]
-        if est.calibrate():
+        ok = est.calibrate_body_flat() if body_flat else est.calibrate()
+        if ok:
             self.acc_accum[self.sensor].reset()
             self.display_acc[self.sensor] = (0.0, 0.0, 0.0)
-            self.status_var.set(f"S{self.sensor}: calibrated (gravity down)")
+            if body_flat:
+                self.status_var.set(
+                    f"S{self.sensor}: calibrated (body flat on table)"
+                )
+            else:
+                self.status_var.set(f"S{self.sensor}: calibrated (gravity down)")
         else:
             self.status_var.set(f"S{self.sensor}: no samples yet")
 
+    def _calibrate(self):
+        self._calibrate_selected(False)
+
+    def _calibrate_body(self):
+        self._calibrate_selected(True)
+
     def _format_info(self, est, linear_acc):
+        q = est.q_body
         lines = [
             f"Sensor S{self.sensor}",
             f"calibrated: {'yes' if est.calibrated else 'no'}",
+            f"frame: {'body (flat)' if est.body_calibrated else 'sensor'}",
             "",
             "acc body [m/s^2]",
             "  " + _vec(est.acc_body),
@@ -100,8 +119,7 @@ class App:
             "  " + _vec(est.gyro_body),
         ]
         if est.calibrated:
-            roll, pitch, yaw = quat_to_euler_deg(est.q)
-            q = est.q
+            roll, pitch, yaw = quat_to_euler_deg(q)
             lines += [
                 "",
                 "linear acc world (frame avg)",
@@ -168,7 +186,7 @@ class App:
                     self.display_acc[i] = avg
             est = self.estimators[self.sensor]
             acc = self.display_acc[self.sensor]
-            self.viewer.render(est.q, acc)
+            self.viewer.render(est.q_body, acc)
             self.info_var.set(self._format_info(est, acc))
         else:
             self.viewer.render((1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
