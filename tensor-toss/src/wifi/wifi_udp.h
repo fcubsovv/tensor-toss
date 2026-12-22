@@ -61,6 +61,6 @@ private:
   WifiUdp& wifi_;
   IPAddress ip_;
   uint16_t port_;
-  char buf_[192];
+  char buf_[512];
   size_t len_ = 0;
 };

@@ -29,12 +29,17 @@ public:
   int8_t  failedSensor() const { return failedSensor_; }
   uint8_t failedChipId() const { return failedChipId_; }
 
+  // Print SPI/chip-id diagnostics for all configured sensors or one CS pin.
+  void printDiagnostics(Print& out);
+  void probePin(uint8_t csPin, Print& out);
+
 private:
   static void acquisitionTaskEntry(void* arg);
   static void senderTaskEntry(void* arg);
   void acquisitionLoop();
   void senderLoop();
   void pollAllSensors();
+  void printSensorDiagnostic(Print& out, uint8_t i);
   bool enqueuePacket(uint8_t type, uint8_t sensor,
                      uint32_t tStartUs, uint32_t tEndUs, uint32_t sensorTime,
                      const uint8_t* payload, uint16_t len,

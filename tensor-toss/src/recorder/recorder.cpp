@@ -15,6 +15,20 @@ constexpr uint32_t kDrainTimeoutMs = 30000;
 constexpr uint32_t kAbortTimeoutMs = 1000;
 // One tick: transient TX-buffer pressure must not stretch a 20 ms batch.
 constexpr uint32_t kSendRetryMs = 1;
+// Diagnostic fallback: if a sensor answers only here, the issue is signal
+// integrity or clock speed rather than a missing sensor.
+constexpr uint32_t kDiagSlowClockHz = 100000;
+
+int measureCsPulldown(uint8_t csPin) {
+  // Weak internal pulldown: if the CS line is wired to a powered sensor board
+  // with a pull-up, it stays high; an open CS wire reads low.
+  pinMode(csPin, INPUT_PULLDOWN);
+  delayMicroseconds(100);
+  const int level = digitalRead(csPin);
+  pinMode(csPin, OUTPUT);
+  digitalWrite(csPin, HIGH);
+  return level;
+}
 
 StartPayload makeStartPayload(uint8_t sensorCount, const SensorConfig& sensor) {
   StartPayload sp{};
@@ -53,6 +67,7 @@ bool Recorder::begin(const RecorderConfig& cfg) {
         firstFailed = static_cast<int8_t>(i);
         failedChipId_ = id;
       }
+      printSensorDiagnostic(Serial, i);
     }
   }
   if (firstFailed >= 0) {
@@ -71,6 +86,62 @@ bool Recorder::begin(const RecorderConfig& cfg) {
 
   begun_ = true;
   return true;
+}
+
+void Recorder::printSensorDiagnostic(Print& out, uint8_t i) {
+  const uint8_t cs = cfg_.csPins[i];
+  const uint8_t id = imu_[i].readChipIdAt(cfg_.spiClockHz);
+  const uint8_t slow = imu_[i].readChipIdAt(kDiagSlowClockHz);
+  const int miso = digitalRead(cfg_.misoPin);
+  const int csPulldown = measureCsPulldown(cs);
+  out.printf("# sensor %u cs=%u: chip_id=0x%02X slow=0x%02X miso_idle=%d cs_pull=%d",
+             static_cast<unsigned>(i), static_cast<unsigned>(cs),
+             static_cast<unsigned>(id), static_cast<unsigned>(slow), miso,
+             csPulldown);
+  if (id == BMI160_CHIP_ID_VALUE) {
+    out.println(" ok");
+  } else if (slow == BMI160_CHIP_ID_VALUE) {
+    out.println(" ok@slow: check SPI wiring/clock");
+  } else if (id == 0xFF && slow == 0xFF) {
+    if (csPulldown == 0) {
+      out.println(" no response: CS line looks open (no pull-up)");
+    } else if (miso) {
+      out.println(" no response: CS line present, MISO high "
+                  "(check power/MOSI/SCK/MISO or sensor)");
+    } else {
+      out.println(" no response: CS line present, MISO low "
+                  "(check power/MOSI/SCK or sensor)");
+    }
+  } else if (id == 0x00 && slow == 0x00) {
+    out.println(" no response: all zero (MISO low/short)");
+  } else {
+    out.println(" bad chip_id: check wiring or sensor");
+  }
+}
+
+void Recorder::printDiagnostics(Print& out) {
+  out.printf("# diag: sck=%d miso=%d mosi=%d clock=%lu\n",
+             cfg_.sckPin, cfg_.misoPin, cfg_.mosiPin,
+             static_cast<unsigned long>(cfg_.spiClockHz));
+  for (uint8_t i = 0; i < cfg_.sensorCount; ++i) {
+    printSensorDiagnostic(out, i);
+  }
+}
+
+void Recorder::probePin(uint8_t csPin, Print& out) {
+  const int csPulldown = measureCsPulldown(csPin);
+  const uint8_t id = Bmi160::probeChipId(SPI, csPin, cfg_.spiClockHz);
+  const uint8_t slow = Bmi160::probeChipId(SPI, csPin, kDiagSlowClockHz);
+  out.printf("OK probe cs=%u chip_id=0x%02X slow=0x%02X cs_pull=%d",
+             static_cast<unsigned>(csPin), static_cast<unsigned>(id),
+             static_cast<unsigned>(slow), csPulldown);
+  if (id == BMI160_CHIP_ID_VALUE) {
+    out.println(" ok");
+  } else if (slow == BMI160_CHIP_ID_VALUE) {
+    out.println(" ok@slow");
+  } else {
+    out.println(" no response");
+  }
 }
 
 bool Recorder::applyConfig(const SensorConfig& cfg) {

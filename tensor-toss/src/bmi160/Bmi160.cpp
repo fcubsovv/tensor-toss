@@ -65,6 +65,21 @@ uint8_t Bmi160::readChipId() {
   return readReg(BMI160_REG_CHIP_ID);
 }
 
+uint8_t Bmi160::readChipIdAt(uint32_t clockHz) {
+  return readRegAt(BMI160_REG_CHIP_ID, clockHz);
+}
+
+uint8_t Bmi160::probeChipId(SPIClass& spi, uint8_t csPin, uint32_t clockHz) {
+  Bmi160 probe;
+  probe.spi_ = &spi;
+  probe.csPin_ = csPin;
+  probe.spiClockHz_ = clockHz;
+  prepareCs(csPin);
+  probe.readReg(BMI160_REG_SPI_DUMMY);
+  delay(BMI160_DELAY_SPI_MODE_MS);
+  return probe.readChipId();
+}
+
 void Bmi160::flushFifo() {
   writeReg(BMI160_REG_CMD, BMI160_CMD_FIFO_FLUSH);
   delay(BMI160_DELAY_FIFO_FLUSH_MS);
@@ -97,14 +112,23 @@ void Bmi160::writeReg(uint8_t reg, uint8_t value) {
 }
 
 uint8_t Bmi160::readReg(uint8_t reg) {
+  return readRegAt(reg, spiClockHz_);
+}
+
+uint8_t Bmi160::readRegAt(uint8_t reg, uint32_t clockHz) {
   uint8_t value = 0;
-  readRegs(reg, &value, 1);
+  readRegsAt(reg, &value, 1, clockHz);
   return value;
 }
 
 void Bmi160::readRegs(uint8_t reg, uint8_t* buf, size_t len) {
+  readRegsAt(reg, buf, len, spiClockHz_);
+}
+
+void Bmi160::readRegsAt(uint8_t reg, uint8_t* buf, size_t len,
+                        uint32_t clockHz) {
   if (len == 0) return;
-  spi_->beginTransaction(SPISettings(spiClockHz_, MSBFIRST, BMI160_SPI_MODE));
+  spi_->beginTransaction(SPISettings(clockHz, MSBFIRST, BMI160_SPI_MODE));
   digitalWrite(csPin_, LOW);
   spi_->transfer(reg | BMI160_SPI_READ_BIT);
   memset(buf, 0, len);

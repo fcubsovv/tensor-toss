@@ -1,5 +1,7 @@
 #include "commands.h"
 
+#include <stdlib.h>
+
 #include "bmi160/sensor_config.h"
 #include "config.h"
 #include "packet_sink.h"
@@ -88,6 +90,33 @@ bool handleCommand(char* line, Recorder& recorder, PacketSink* sink, Print& out)
 
   if (strcmp(line, "info") == 0) {
     replyConfig(recorder, out);
+    return false;
+  }
+
+  if (strcmp(line, "diag") == 0) {
+    if (recorder.isRecording()) {
+      replyError(out, "busy");
+      return false;
+    }
+    recorder.printDiagnostics(out);
+    return false;
+  }
+
+  if (strncmp(line, "probe", 5) == 0 &&
+      (line[5] == ' ' || line[5] == '\t' || line[5] == '\0')) {
+    if (recorder.isRecording()) {
+      replyError(out, "busy");
+      return false;
+    }
+    char* arg = line + 5;
+    while (*arg == ' ' || *arg == '\t') ++arg;
+    char* end = nullptr;
+    const long pin = strtol(arg, &end, 10);
+    if (end == arg || *end != '\0' || pin < 0 || pin > 33) {
+      replyError(out, "bad pin");
+      return false;
+    }
+    recorder.probePin(static_cast<uint8_t>(pin), out);
     return false;
   }
 
