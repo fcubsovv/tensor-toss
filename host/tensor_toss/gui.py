@@ -9,11 +9,46 @@ import tkinter as tk
 from . import bmi160, protocol
 from .attitude import AttitudeEstimator
 from .link import Link, LinkError
-from .math3d import quat_to_euler_deg
+from .math3d import add, quat_to_euler_deg, scale
 from .viewer3d import Viewer3D
 
 _NO_DATA_TIMEOUT_S = 2.0
 _STOP_TIMEOUT_S = 1.5
+
+
+class _FrameAverage:
+    """Time-weighted mean over samples since the previous take().
+
+    The integration window is the actual time between display frames, so no
+    fixed frame rate is assumed.
+    """
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self._sum = (0.0, 0.0, 0.0)
+        self._time = 0.0
+        self._last_t_us = None
+        self._last_value = None
+
+    def add(self, t_us, value):
+        if self._last_t_us is not None:
+            dt = (t_us - self._last_t_us) * 1e-6
+            if dt > 0.0:
+                mid = scale(add(self._last_value, value), 0.5)
+                self._sum = add(self._sum, scale(mid, dt))
+                self._time += dt
+        self._last_t_us = t_us
+        self._last_value = value
+
+    def take(self):
+        if self._time <= 0.0:
+            return None
+        avg = scale(self._sum, 1.0 / self._time)
+        self._sum = (0.0, 0.0, 0.0)
+        self._time = 0.0
+        return avg
 
 
 def _stream_worker(port, baud, set_cmd, out_queue, stop_event):
@@ -74,6 +109,8 @@ class App:
 
         self.sensor = 0
         self.estimators = []
+        self.acc_accum = []
+        self.display_acc = []
         self.queue = queue.Queue()
         self.stop_event = threading.Event()
 
@@ -128,11 +165,13 @@ class App:
             return
         est = self.estimators[self.sensor]
         if est.calibrate():
+            self.acc_accum[self.sensor].reset()
+            self.display_acc[self.sensor] = (0.0, 0.0, 0.0)
             self.status_var.set(f"S{self.sensor}: calibrated (gravity down)")
         else:
             self.status_var.set(f"S{self.sensor}: no samples yet")
 
-    def _format_info(self, est):
+    def _format_info(self, est, linear_acc):
         lines = [
             f"Sensor S{self.sensor}",
             f"calibrated: {'yes' if est.calibrated else 'no'}",
@@ -147,8 +186,8 @@ class App:
             q = est.q
             lines += [
                 "",
-                "linear acc world [m/s^2]",
-                "  " + _vec(est.linear_acc_world),
+                "linear acc world (frame avg)",
+                "  " + _vec(linear_acc) + " m/s^2",
                 "",
                 "roll pitch yaw [deg]",
                 f"  {roll:+8.2f} {pitch:+8.2f} {yaw:+8.2f}",
@@ -175,6 +214,10 @@ class App:
                 self.estimators = [
                     AttitudeEstimator(info.odr_hz) for _ in range(info.sensor_count)
                 ]
+                self.acc_accum = [_FrameAverage() for _ in range(info.sensor_count)]
+                self.display_acc = [
+                    (0.0, 0.0, 0.0) for _ in range(info.sensor_count)
+                ]
                 for i, rb in enumerate(self.radio_buttons):
                     rb.configure(
                         state=tk.NORMAL if i < info.sensor_count else tk.DISABLED
@@ -184,8 +227,10 @@ class App:
                 _, sid, samples = msg
                 if 0 <= sid < len(self.estimators):
                     est = self.estimators[sid]
+                    accum = self.acc_accum[sid]
                     for t_us, acc, gyro in samples:
                         est.update(t_us, acc, gyro)
+                        accum.add(t_us, est.linear_acc_world)
             elif kind == "error":
                 error = msg[1]
             elif kind == "done":
@@ -199,9 +244,14 @@ class App:
             self.status_var.set("stream ended")
 
         if self.sensor < len(self.estimators):
+            for i, accum in enumerate(self.acc_accum):
+                avg = accum.take()
+                if avg is not None:
+                    self.display_acc[i] = avg
             est = self.estimators[self.sensor]
-            self.viewer.render(est.q, est.linear_acc_world)
-            self.info_var.set(self._format_info(est))
+            acc = self.display_acc[self.sensor]
+            self.viewer.render(est.q, acc)
+            self.info_var.set(self._format_info(est, acc))
         else:
             self.viewer.render((1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
         if not done:
