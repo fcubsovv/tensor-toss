@@ -1,3 +1,8 @@
+"""Legacy parser for the microcontroller/ prototype binary stream.
+
+Kept as a reference for the early protocol. The current host implementation
+lives in host/tensor_toss/.
+"""
 import struct
 import time
 import serial

@@ -1,6 +1,10 @@
-# tensor-toss-fisoiia
+# tensor-toss: паспорт твёрдого тела по трём IMU
 
-Электронное ядро на ESP32 + 3 × BMI160 (SPI) и приём сырых данных на ноутбуке.
+Исследовательская работа ВПВ (механика, ФРКТ): электронное ядро на ESP32 +
+3 × BMI160 (SPI) и приём сырых данных на ноутбуке. Прошивка собирает данные
+датчиков и передаёт их по USB или WiFi; host показывает ориентацию и линейное
+ускорение в 3D и пишет CSV; офлайн-пакет `analysis/` содержит расчётное ядро
+для восстановления «паспорта тела».
 
 ## Структура
 
@@ -42,10 +46,50 @@ host/
       frame_average.py       среднее ускорение за кадр отрисовки
       stream.py              фоновый поток: связь, восстановление, декодирование
       gui.py                 окно: выбор датчика, калибровка, 3D-вид, поток
+analysis/                    офлайн-расчётное ядро (reference)
+  requirements.txt
+  scripts/synthetic_demo.py  синтетический бросок -> CSV -> JSON-паспорт
+  tests/test_synthetic.py    синтетические тесты ядра
+  vpv/                       mathutils, simulate, inertia_id, cm_location,
+                             calibration, rigid_check, pendulum, geometrize,
+                             impact, rolling_surface, granular, segmentation,
+                             io_log, pipeline
+docs/                        план, теория, установка, софт, оборудование
+personal_tech/               личный технический план (LaTeX + PDF)
+templates/                   шаблоны журнала экспериментов и паспорта тела
+microcontroller/             legacy-прототип прошивки (SPI-логгер, reference)
+get_info.py                  legacy-прототип разбора потока microcontroller/
+AGENTS.md                    рабочие принципы проекта
 ```
 
-Старые материалы (`microcontroller/`, `get_info.py`) пока оставлены как есть.
-Принципы работы над проектом — в `AGENTS.md`.
+Актуальный код — `tensor-toss/` и `host/`. `docs/`, `analysis/`,
+`personal_tech/` и `templates/` — сохранённая и обновлённая теоретическая и
+расчётная база работы. `microcontroller/` и `get_info.py` — ранний прототип
+прошивки и парсера, оставленный как референс (его формат пакетов отличается от
+текущего `tensor-toss/`).
+
+## Документация, офлайн-анализ и legacy
+
+- `docs/PLAN.md` — план работы и эксперименты; `docs/THEORY.md` — формулы,
+  наблюдаемость и бюджет ошибок; `docs/SETUP_AND_PROTOCOLS.md` — сборка и
+  протоколы измерений; `docs/SOFTWARE.md` — архитектура софта и форматы
+  данных; `docs/EQUIPMENT_UPDATE.md` — питание, провода и учёт ядра.
+- `personal_tech/VPV_personal_tech.tex` (и `.pdf`) — личный технический план.
+- `analysis/vpv/` — офлайн-ядро паспорта тела: тензор инерции, ЦМ датчиков,
+  калибровки, маятник, удары, эквивалентная геометрия. Проверка на синтетике:
+
+  ```bash
+  PYTHONPATH=analysis python3 analysis/tests/test_synthetic.py
+  PYTHONPATH=analysis python3 analysis/scripts/synthetic_demo.py
+  ```
+
+  `analysis/io_log.py` читает старый широкий CSV-формат прошивки
+  (`t_us,s0_ax,...`); текущий host пишет длинный CSV
+  (`t_us,sensor,ax_m_s2,...`), поэтому для новых записей нужен адаптер.
+- `templates/` — шаблоны журнала экспериментов и паспорта тела.
+- `microcontroller/` и `get_info.py` — legacy-прототип: SPI-логгер и парсер
+  его бинарного потока; актуальные прошивка и приём — в `tensor-toss/` и
+  `host/`.
 
 ## Железо
 
