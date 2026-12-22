@@ -114,9 +114,17 @@ def take_packet(buf: bytearray, stats: StreamStats | None = None) -> Packet | No
         if len(buf) < HEADER_SIZE + CRC_SIZE:
             return None
 
-        magic, ptype, sensor, seq, t0, t1, sensor_time, plen, flags = struct.unpack_from(
-            HEADER_FMT, buf, 0
-        )
+        (
+            magic,
+            ptype,
+            sensor,
+            seq,
+            t0,
+            t1,
+            sensor_time,
+            plen,
+            flags,
+        ) = struct.unpack_from(HEADER_FMT, buf, 0)
         if magic != MAGIC or plen > MAX_PAYLOAD:
             if stats is not None:
                 stats.malformed += 1

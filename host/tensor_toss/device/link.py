@@ -140,10 +140,16 @@ class Link:
                             raise LinkError(line[3:].strip() or "device error")
                         return protocol.parse_stop(pkt.payload)
                     continue
-            if self._buf and self._buf[0] not in b"#OE" and self._buf[0] != protocol.MAGIC_BYTES[0]:
+            if self._buf and self._buf[0] not in b"#OE" and (
+                self._buf[0] != protocol.MAGIC_BYTES[0]
+            ):
                 protocol.take_packet(self._buf, self.stats)
             if time.monotonic() >= deadline:
-                hint = "old firmware?" if saw_binary else f"check connection to {self.description}"
+                hint = (
+                    "old firmware?"
+                    if saw_binary
+                    else f"check connection to {self.description}"
+                )
                 raise LinkTimeout(f"timeout waiting for stop ({hint})")
             self._pump_until(deadline)
 
@@ -162,7 +168,9 @@ class Link:
             except LinkError as e:
                 if str(e).strip() == "busy":
                     try:
-                        self.stop(timeout=min(1.0, max(0.1, deadline - time.monotonic())))
+                        self.stop(
+                            timeout=min(1.0, max(0.1, deadline - time.monotonic()))
+                        )
                     except LinkError:
                         pass
                     next_send = 0.0

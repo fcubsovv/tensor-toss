@@ -131,7 +131,8 @@ def run_live(link: Link, stream, args, stats: dict, csv_writer, csv_file) -> Non
             continue
         elapsed = max(now - last_display, 1e-9)
         rates = "  ".join(
-            f"S{i}:{(counts[i] - prev_counts[i]) / elapsed:6.1f}Hz" for i in range(count)
+            f"S{i}:{(counts[i] - prev_counts[i]) / elapsed:6.1f}Hz"
+            for i in range(count)
         )
         print(
             f"t={last_t_us / 1e6:8.3f}s  {rates}  "

@@ -9,8 +9,22 @@ DPS_TO_RAD_S = math.pi / 180.0
 
 # Register codes (see firmware/src/bmi160_regs.h) with their text names.
 ACC_RANGES = {"2g": 0x03, "4g": 0x05, "8g": 0x08, "16g": 0x0C}
-GYR_RANGES = {"125dps": 0x04, "250dps": 0x03, "500dps": 0x02, "1000dps": 0x01, "2000dps": 0x00}
-ODR_CODES = {"25": 0x06, "50": 0x07, "100": 0x08, "200": 0x09, "400": 0x0A, "800": 0x0B, "1600": 0x0C}
+GYR_RANGES = {
+    "125dps": 0x04,
+    "250dps": 0x03,
+    "500dps": 0x02,
+    "1000dps": 0x01,
+    "2000dps": 0x00,
+}
+ODR_CODES = {
+    "25": 0x06,
+    "50": 0x07,
+    "100": 0x08,
+    "200": 0x09,
+    "400": 0x0A,
+    "800": 0x0B,
+    "1600": 0x0C,
+}
 FILTERS = {"osr4": 0x00, "osr2": 0x01, "normal": 0x02}
 
 ACC_LSB_PER_G = {0x03: 16384.0, 0x05: 8192.0, 0x08: 4096.0, 0x0C: 2048.0}
@@ -44,7 +58,9 @@ class Sample:
 class FifoParser:
     """Parses raw BMI160 FIFO bytes (header mode) into physical samples."""
 
-    def __init__(self, sensor: int, acc_lsb_per_g: float, gyr_lsb_per_dps: float):
+    def __init__(
+        self, sensor: int, acc_lsb_per_g: float, gyr_lsb_per_dps: float
+    ):
         self.sensor = sensor
         self._acc_scale = G0 / acc_lsb_per_g
         self._gyr_scale = DPS_TO_RAD_S / gyr_lsb_per_dps
@@ -81,7 +97,9 @@ class FifoParser:
             elif hdr == 0x44:  # SENSORTIME frame
                 if i + 4 > n:
                     break
-                self.last_sensortime = buf[i + 1] | (buf[i + 2] << 8) | (buf[i + 3] << 16)
+                self.last_sensortime = (
+                    buf[i + 1] | (buf[i + 2] << 8) | (buf[i + 3] << 16)
+                )
                 i += 4
             elif hdr == 0x40:  # skip frame
                 if i + 2 > n:
