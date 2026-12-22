@@ -40,24 +40,29 @@ bool parseSet(char* args, SensorConfig& cfg) {
 
 }  // namespace
 
-void handleCommand(char* line, Recorder& recorder, PacketSink* sink, Print& out) {
+bool handleCommand(char* line, Recorder& recorder, PacketSink* sink, Print& out) {
   while (*line == ' ' || *line == '\t') ++line;
   size_t n = strlen(line);
   while (n > 0 && (line[n - 1] == ' ' || line[n - 1] == '\t' ||
                    line[n - 1] == '\r' || line[n - 1] == '\n')) {
     line[--n] = '\0';
   }
-  if (n == 0) return;
+  if (n == 0) return false;
 
   if (strcmp(line, "discover") == 0) {
     out.println("OK tensor-toss");
-    return;
+    return false;
+  }
+
+  if (strcmp(line, "reboot") == 0) {
+    out.println("OK rebooting");
+    return true;
   }
 
   if (strcmp(line, "stop") == 0) {
     if (recorder.isRecording()) recorder.stop();
     out.println("OK");
-    return;
+    return false;
   }
 
   if (strcmp(line, "start") == 0) {
@@ -67,31 +72,32 @@ void handleCommand(char* line, Recorder& recorder, PacketSink* sink, Print& out)
       replyError(out, "start failed");
     }
     // On success the binary START packet is the acknowledgement.
-    return;
+    return false;
   }
 
   if (strcmp(line, "info") == 0) {
     replyConfig(recorder, out);
-    return;
+    return false;
   }
 
   if (strncmp(line, "set", 3) == 0 && (line[3] == ' ' || line[3] == '\0')) {
     if (recorder.isRecording()) {
       replyError(out, "busy");
-      return;
+      return false;
     }
     SensorConfig next = recorder.config();
     if (!parseSet(line + 3, next)) {
       replyError(out, "bad config");
-      return;
+      return false;
     }
     if (!recorder.applyConfig(next)) {
       replyConfigError(recorder, out);
-      return;
+      return false;
     }
     replyConfig(recorder, out);
-    return;
+    return false;
   }
 
   replyError(out, "unknown command");
+  return false;
 }

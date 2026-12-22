@@ -78,7 +78,13 @@ info                       -> OK odr=800 acc=16g gyr=2000dps ... recording=0
 set odr=1600 acc=8g gyr=1000dps acc_filter=normal gyr_filter=normal fifo_time=0
 start                      -> бинарный поток (первый пакет START)
 stop                       -> остановка, STOP-пакет, затем "OK"
+reboot                     -> "OK rebooting" и перезагрузка ESP32
 ```
+
+`reboot` можно набрать прямо в уже открытом мониторе (`pio device
+monitor`): порт не закрывается, и после перезагрузки видны сообщения
+`setup()` (`# ready: ...`, `# wifi connecting`). Команда работает и по WiFi
+UDP.
 
 Поля `set`: `odr` (`25/50/100/200/400/800/1600`), `acc` (`2g/4g/8g/16g`),
 `gyr` (`125dps/250dps/500dps/1000dps/2000dps`), `acc_filter` и `gyr_filter`
@@ -120,7 +126,7 @@ reconnecting`, после восстановления — снова `# wifi re
 WiFi так и не поднялся, USB-управление продолжает работать. Поток данных
 уходит в тот транспорт, из которого пришла команда `start`: USB или UDP;
 одновременно поток не дублируется. Команды по UDP текстовые, те же
-`info`/`set`/`start`/`stop`. Для поиска ESP32 ноутбук может отправить
+`info`/`set`/`start`/`stop`/`reboot`. Для поиска ESP32 ноутбук может отправить
 broadcast-команду `discover` на `kWifiPort`; ESP32 отвечает `OK tensor-toss`,
 после чего шлёт бинарные пакеты на адрес и порт отправителя. Один бинарный
 пакет — одна UDP-датаграмма.

@@ -23,6 +23,13 @@ constexpr size_t kCommandMax = 160;
 char lineBuf[kCommandMax];
 size_t lineLen = 0;
 
+void rebootNow() {
+  Serial.flush();
+  // Give a queued UDP reply a moment to leave before WiFi is reset.
+  delay(50);
+  ESP.restart();
+}
+
 void pollSerial() {
   while (Serial.available() > 0) {
     const char c = static_cast<char>(Serial.read());
@@ -30,7 +37,9 @@ void pollSerial() {
       if (lineLen > 0) {
         lineBuf[lineLen] = '\0';
         lineLen = 0;
-        handleCommand(lineBuf, recorder, &serialSink, Serial);
+        if (handleCommand(lineBuf, recorder, &serialSink, Serial)) {
+          rebootNow();
+        }
       }
     } else if (lineLen < sizeof(lineBuf) - 1) {
       lineBuf[lineLen++] = c;
@@ -44,8 +53,9 @@ void pollWifi() {
   if (n <= 0) return;
   buf[n] = '\0';
   UdpReply reply(wifi, wifi.peerIp(), wifi.peerPort());
-  handleCommand(buf, recorder, &wifi, reply);
+  const bool reboot = handleCommand(buf, recorder, &wifi, reply);
   reply.flush();
+  if (reboot) rebootNow();
 }
 
 }  // namespace
