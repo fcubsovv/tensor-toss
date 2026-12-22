@@ -5,9 +5,9 @@ import csv
 import sys
 import time
 
-from . import bmi160, protocol
-from .link import Link, LinkError, open_link
-from .transport import DEFAULT_BAUD, DEFAULT_UDP_PORT
+from .device import bmi160, protocol
+from .device.link import Link, LinkError, open_link
+from .device.transport import DEFAULT_BAUD, DEFAULT_UDP_PORT
 
 CSV_HEADER = [
     "t_us", "sensor",
@@ -146,7 +146,7 @@ def main(argv: list[str] | None = None) -> int:
     set_cmd = build_set_command(args)
     if args.gui:
         try:
-            from .gui import run_gui
+            from .ui.gui import run_gui
         except ImportError as e:
             print(f"error: GUI requires tkinter ({e})", file=sys.stderr)
             return 1

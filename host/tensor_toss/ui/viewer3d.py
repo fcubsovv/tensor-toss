@@ -7,7 +7,7 @@ linear acceleration vector. No serial or filtering logic lives here.
 import math
 import tkinter as tk
 
-from .math3d import cross, dot, norm, normalize, quat_rotate
+from ..model.math3d import cross, dot, norm, normalize, quat_rotate
 
 _HX, _HY, _HZ = 0.035, 0.022, 0.005
 _VERTS = (

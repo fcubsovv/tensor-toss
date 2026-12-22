@@ -1,7 +1,6 @@
 #pragma once
 
 #include <Arduino.h>
-#include <SPI.h>
 #include "bmi160_regs.h"
 
 enum class AccRange : uint8_t {
@@ -49,34 +48,7 @@ float accLsbPerG(AccRange range);
 float gyrLsbPerDps(GyrRange range);
 float odrHz(Odr odr);
 
-// Text form used by the USB command interface, e.g.:
+// Text form used by the command interface, e.g.:
 // "odr=800 acc=16g gyr=2000dps acc_filter=normal gyr_filter=normal fifo_time=0"
 String formatSensorConfig(const SensorConfig& cfg);
 bool applyConfigToken(SensorConfig& cfg, const char* key, const char* value);
-
-class Bmi160 {
-public:
-  // Must be called for every CS pin before the first SPI transaction.
-  static void prepareCs(uint8_t csPin);
-
-  // Reset, switch to SPI, verify CHIP_ID, start acc+gyro, apply cfg and read it back.
-  bool begin(SPIClass& spi, uint8_t csPin, uint32_t spiClockHz, const SensorConfig& cfg);
-  bool applyConfig(const SensorConfig& cfg);
-
-  uint8_t  readChipId();
-  void     flushFifo();
-  size_t   readFifo(uint8_t* buf, size_t maxLen);
-  uint32_t readSensorTime();
-
-  const SensorConfig& config() const { return cfg_; }
-
-private:
-  void    writeReg(uint8_t reg, uint8_t value);
-  uint8_t readReg(uint8_t reg);
-  void    readRegs(uint8_t reg, uint8_t* buf, size_t len);
-
-  SPIClass*    spi_ = nullptr;
-  uint8_t      csPin_ = 0;
-  uint32_t     spiClockHz_ = 8000000;
-  SensorConfig cfg_;
-};

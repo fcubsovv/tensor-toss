@@ -3,94 +3,14 @@
 import queue
 import sys
 import threading
-import time
 import tkinter as tk
 
-from . import bmi160, protocol
-from .attitude import AttitudeEstimator
-from .link import LinkError, LinkTimeout, open_link
-from .math3d import add, quat_to_euler_deg, scale
+from ..device import bmi160, protocol
+from ..model.attitude import AttitudeEstimator
+from ..model.math3d import quat_to_euler_deg
+from .frame_average import FrameAverage
+from .stream import stream_worker
 from .viewer3d import Viewer3D
-
-_NO_DATA_TIMEOUT_S = 2.0
-_STOP_TIMEOUT_S = 1.5
-
-
-class _FrameAverage:
-    """Time-weighted mean over samples since the previous take().
-
-    The integration window is the actual time between display frames, so no
-    fixed frame rate is assumed.
-    """
-
-    def __init__(self):
-        self.reset()
-
-    def reset(self):
-        self._sum = (0.0, 0.0, 0.0)
-        self._time = 0.0
-        self._last_t_us = None
-        self._last_value = None
-
-    def add(self, t_us, value):
-        if self._last_t_us is not None:
-            dt = (t_us - self._last_t_us) * 1e-6
-            if dt > 0.0:
-                mid = scale(add(self._last_value, value), 0.5)
-                self._sum = add(self._sum, scale(mid, dt))
-                self._time += dt
-        self._last_t_us = t_us
-        self._last_value = value
-
-    def take(self):
-        if self._time <= 0.0:
-            return None
-        avg = scale(self._sum, 1.0 / self._time)
-        self._sum = (0.0, 0.0, 0.0)
-        self._time = 0.0
-        return avg
-
-
-def _stream_worker(args, set_cmd, out_queue, stop_event):
-    try:
-        with open_link(args) as link:
-            link.stop()
-            if set_cmd is not None:
-                link.command(set_cmd)
-            stream = link.start_stream()
-            out_queue.put(("info", stream.info))
-            last_data = time.monotonic()
-            try:
-                while not stop_event.is_set():
-                    try:
-                        pkt = link.read_packet(timeout=0.2)
-                    except LinkTimeout:
-                        if stop_event.is_set():
-                            break
-                        if time.monotonic() - last_data > _NO_DATA_TIMEOUT_S:
-                            raise LinkError("no data from device")
-                        continue
-                    last_data = time.monotonic()
-                    if pkt.type == protocol.PKT_DATA:
-                        samples = stream.samples(pkt)
-                        if samples:
-                            out_queue.put((
-                                "batch",
-                                pkt.sensor,
-                                [(t_us, s.acc, s.gyro) for t_us, s in samples
-                                 if s.acc is not None and s.gyro is not None],
-                            ))
-                    elif pkt.type == protocol.PKT_STOP:
-                        break
-            finally:
-                try:
-                    link.stop(timeout=_STOP_TIMEOUT_S)
-                except Exception:
-                    pass
-    except Exception as e:
-        out_queue.put(("error", str(e)))
-    finally:
-        out_queue.put(("done", None))
 
 
 def _vec(v):
@@ -147,7 +67,7 @@ class App:
         ).pack(side=tk.RIGHT, fill=tk.Y)
 
         self.worker = threading.Thread(
-            target=_stream_worker,
+            target=stream_worker,
             args=(args, set_cmd, self.queue, self.stop_event),
             daemon=True,
         )
@@ -212,7 +132,7 @@ class App:
                 self.estimators = [
                     AttitudeEstimator(info.odr_hz) for _ in range(info.sensor_count)
                 ]
-                self.acc_accum = [_FrameAverage() for _ in range(info.sensor_count)]
+                self.acc_accum = [FrameAverage() for _ in range(info.sensor_count)]
                 self.display_acc = [
                     (0.0, 0.0, 0.0) for _ in range(info.sensor_count)
                 ]

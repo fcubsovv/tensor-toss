@@ -7,21 +7,10 @@
 #include "freertos/semphr.h"
 #include "freertos/message_buffer.h"
 
-#include "Bmi160.h"
+#include "bmi160/Bmi160.h"
+#include "config.h"
 #include "packet_sink.h"
 #include "protocol.h"
-
-struct RecorderConfig {
-  int8_t   sckPin = 0;
-  int8_t   misoPin = 0;
-  int8_t   mosiPin = 0;
-  uint8_t  sensorCount = 0;
-  uint8_t  csPins[PKT_MAX_SENSORS] = {0, 0, 0};
-  uint32_t spiClockHz = 8000000;
-  SensorConfig sensor;
-  uint32_t pollPeriodMs = 20;
-  size_t   queueBytes = 64 * 1024;
-};
 
 // Owns the SPI bus, the sensors and the binary packet queue.
 class Recorder {

@@ -1,10 +1,10 @@
 #include <Arduino.h>
 
-#include "commands.h"
+#include "commands/commands.h"
 #include "config.h"
 #include "packet_sink.h"
-#include "recorder.h"
-#include "wifi_udp.h"
+#include "recorder/recorder.h"
+#include "wifi/wifi_udp.h"
 
 namespace {
 

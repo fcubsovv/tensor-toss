@@ -1,8 +1,9 @@
 #include "commands.h"
 
+#include "bmi160/sensor_config.h"
 #include "config.h"
 #include "packet_sink.h"
-#include "recorder.h"
+#include "recorder/recorder.h"
 
 namespace {
 
