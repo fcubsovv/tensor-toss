@@ -32,6 +32,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--csv", metavar="PATH", help="write all samples to a CSV file")
     p.add_argument("--refresh", type=float, default=5.0,
                    help="live display refresh rate in Hz (default: 5)")
+    p.add_argument("--gui", action="store_true",
+                   help="open real-time 3D window instead of terminal output")
     return p
 
 
@@ -128,6 +130,13 @@ def main(argv: list[str] | None = None) -> int:
         print("error: --refresh must be positive", file=sys.stderr)
         return 2
     set_cmd = build_set_command(args)
+    if args.gui:
+        try:
+            from .gui import run_gui
+        except ImportError as e:
+            print(f"error: GUI requires tkinter ({e})", file=sys.stderr)
+            return 1
+        return run_gui(args, set_cmd)
     csv_file = open(args.csv, "w", newline="") if args.csv else None
     csv_writer = csv.writer(csv_file) if csv_file is not None else None
     if csv_writer is not None:
