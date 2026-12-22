@@ -11,6 +11,11 @@ BMI160 datasheet noise densities and critical damping:
   ki = kp^2 / 4 = 0.1504 1/s^2
        (critically damped gyro-bias observer: s^2 + kp*s + ki = 0)
 
+At rest the gyroscope directly measures its own bias (zero angular rate
+update, ZARU). A stationary window gives the mean rate and its spread; when
+the body is at rest the bias is pulled smoothly towards that mean. Calibration
+uses the same window mean instead of a single noisy sample.
+
 Conventions:
   sensor frame = BMI160 axes
   world frame  = Z up; at rest accelerometer reads +g along +Z, gravity is -Z
@@ -19,6 +24,7 @@ Conventions:
 """
 
 import math
+from collections import deque
 
 from .math3d import (
     add,
@@ -50,6 +56,82 @@ KI = KP * KP / 4.0                     # 1/s^2
 # density and the Nyquist bandwidth (ODR / 2).
 _GATE_SIGMAS = 3.0
 
+# Calibration means and rest statistics use the last half second of samples.
+_WINDOW_S = 0.5
+# Rest means angular rate below 0.5 deg/s and sample spread consistent with
+# the datasheet noise. Slower rotations are indistinguishable from bias.
+_REST_GYRO_MAX_RAD_S = math.radians(0.5)
+_REST_STD_SIGMAS = 5.0
+# First-order time constant of the stationary gyro-bias update.
+_BIAS_TAU_S = 1.0
+# A gap longer than this starts a fresh window (e.g. after a dropped link).
+_MAX_DT_S = 0.25
+
+
+class _SampleWindow:
+    """Fixed-duration window with O(1) means and standard deviations."""
+
+    def __init__(self, maxlen):
+        self.maxlen = max(1, maxlen)
+        self._items = deque()
+        self._sum_a = [0.0, 0.0, 0.0]
+        self._sum_g = [0.0, 0.0, 0.0]
+        self._sum_aa = [0.0, 0.0, 0.0]
+        self._sum_gg = [0.0, 0.0, 0.0]
+
+    def clear(self):
+        self._items.clear()
+        for i in range(3):
+            self._sum_a[i] = self._sum_aa[i] = 0.0
+            self._sum_g[i] = self._sum_gg[i] = 0.0
+
+    def _accumulate(self, item, sign):
+        for i in range(3):
+            a = item[i]
+            g = item[3 + i]
+            self._sum_a[i] += sign * a
+            self._sum_aa[i] += sign * a * a
+            self._sum_g[i] += sign * g
+            self._sum_gg[i] += sign * g * g
+
+    def add(self, acc, gyro):
+        if len(self._items) == self.maxlen:
+            self._accumulate(self._items.popleft(), -1.0)
+        item = (acc[0], acc[1], acc[2], gyro[0], gyro[1], gyro[2])
+        self._items.append(item)
+        self._accumulate(item, 1.0)
+
+    @property
+    def count(self):
+        return len(self._items)
+
+    @property
+    def full(self):
+        return len(self._items) >= self.maxlen
+
+    def mean_acc(self):
+        n = len(self._items)
+        return tuple(s / n for s in self._sum_a)
+
+    def mean_gyro(self):
+        n = len(self._items)
+        return tuple(s / n for s in self._sum_g)
+
+    def _max_std(self, sums, sumsq):
+        n = len(self._items)
+        best = 0.0
+        for i in range(3):
+            mean = sums[i] / n
+            var = max(0.0, sumsq[i] / n - mean * mean)
+            best = max(best, math.sqrt(var))
+        return best
+
+    def std_acc(self):
+        return self._max_std(self._sum_a, self._sum_aa)
+
+    def std_gyro(self):
+        return self._max_std(self._sum_g, self._sum_gg)
+
 
 class AttitudeEstimator:
     """Mahony attitude filter plus world-frame linear acceleration."""
@@ -57,6 +139,11 @@ class AttitudeEstimator:
     def __init__(self, odr_hz):
         sigma_acc = _ACC_NOISE_G * G0 * math.sqrt(odr_hz / 2.0)
         self.acc_gate = _GATE_SIGMAS * sigma_acc
+        self._rest_acc_std = _REST_STD_SIGMAS * sigma_acc
+        self._rest_gyro_std = (
+            _REST_STD_SIGMAS * _GYRO_NOISE_RAD_S * math.sqrt(odr_hz / 2.0)
+        )
+        self._window = _SampleWindow(int(round(odr_hz * _WINDOW_S)))
 
         self.q = (1.0, 0.0, 0.0, 0.0)
         self.body_offset = (1.0, 0.0, 0.0, 0.0)
@@ -72,19 +159,39 @@ class AttitudeEstimator:
         self._latest_gyro = None
         self._prev_t_us = None
 
-    def calibrate(self):
-        """Take the latest rest sample: align measured up with +Z, gravity -Z."""
-        if self._latest_acc is None or self._latest_gyro is None:
+    @property
+    def has_samples(self):
+        return self._window.count > 0
+
+    @property
+    def is_resting(self):
+        w = self._window
+        if not w.full:
             return False
-        n = norm(self._latest_acc)
+        if norm(w.mean_gyro()) > _REST_GYRO_MAX_RAD_S:
+            return False
+        if w.std_gyro() > self._rest_gyro_std:
+            return False
+        if w.std_acc() > self._rest_acc_std:
+            return False
+        return abs(norm(w.mean_acc()) - G0) <= self.acc_gate
+
+    def calibrate(self):
+        """Align the window-averaged up vector with +Z, gravity -Z."""
+        if not self._window.count:
+            return False
+        if self._window.full and not self.is_resting:
+            return False
+        acc = self._window.mean_acc()
+        n = norm(acc)
         if n == 0.0:
             return False
-        u = scale(self._latest_acc, 1.0 / n)
+        u = scale(acc, 1.0 / n)
         self.q = quat_from_two_vectors(u, _WORLD_UP)
         self.body_offset = (1.0, 0.0, 0.0, 0.0)
         self.body_calibrated = False
-        self.acc_bias = sub(self._latest_acc, scale(u, G0))
-        self.gyro_bias = self._latest_gyro
+        self.acc_bias = sub(acc, scale(u, G0))
+        self.gyro_bias = self._window.mean_gyro()
         self.linear_acc_world = (0.0, 0.0, 0.0)
         self.calibrated = True
         return True
@@ -114,13 +221,26 @@ class AttitudeEstimator:
         self._latest_acc = acc
         self._latest_gyro = gyro
 
-        if self._prev_t_us is None:
-            self._prev_t_us = t_us
-            return
-        dt = (t_us - self._prev_t_us) * 1e-6
+        dt = None
+        if self._prev_t_us is not None:
+            dt = (t_us - self._prev_t_us) * 1e-6
+            if dt > _MAX_DT_S:
+                self._window.clear()
         self._prev_t_us = t_us
-        if not self.calibrated or dt <= 0.0:
+        self._window.add(acc, gyro)
+
+        if not self.calibrated or dt is None or dt <= 0.0:
             return
+
+        # Stationary zero-rate update: at rest the gyro measures only its
+        # bias. Pull the bias smoothly towards the window mean, all axes.
+        if self.is_resting:
+            gyro_mean = self._window.mean_gyro()
+            alpha = 1.0 - math.exp(-dt / _BIAS_TAU_S)
+            self.gyro_bias = add(
+                self.gyro_bias,
+                scale(sub(gyro_mean, self.gyro_bias), alpha),
+            )
 
         a = sub(acc, self.acc_bias)
 
