@@ -48,9 +48,6 @@ class Transport:
         """Best-effort transport recovery after missing data; True if attempted."""
         return False
 
-    def flush(self) -> None:
-        pass
-
     def close(self) -> None:
         pass
 
@@ -73,9 +70,6 @@ class SerialTransport(Transport):
             return self.ser.read(n)
         self.ser.timeout = max(0.0, timeout)
         return self.ser.read(1)
-
-    def flush(self) -> None:
-        self.ser.flush()
 
     def close(self) -> None:
         if self.ser.is_open:

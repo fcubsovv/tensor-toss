@@ -13,7 +13,7 @@ are in rest.py; calibration state and procedures are in calibration.py.
 from .calibration import Calibration
 from .math3d import Quat, Vec3
 from .noise import G0, KI, KP, limits_for_odr
-from .rest import MAX_GAP_S, RestDetector
+from .rest import MAX_GAP_S, SampleWindow
 
 _WORLD_UP = Vec3(0.0, 0.0, 1.0)
 
@@ -60,67 +60,42 @@ def linear_acceleration_world(q: Quat, acc_corrected: Vec3) -> Vec3:
 
 
 class AttitudeEstimator:
-    """Composition of rest detector, calibration and Mahony filter."""
+    """Composition of rest window, calibration and Mahony filter."""
 
     def __init__(self, odr_hz: float):
         limits = limits_for_odr(odr_hz)
-        self._rest = RestDetector(odr_hz, limits)
+        self._window = SampleWindow(odr_hz, limits)
         self._filter = MahonyFilter(limits.acc_gate)
-        self._calibration = Calibration()
+        self.calibration = Calibration()
 
-        self.acc_gate = limits.acc_gate
-        self.q: Quat = Quat.identity()
-        self.acc_body: Vec3 = Vec3(0.0, 0.0, 0.0)
-        self.gyro_body: Vec3 = Vec3(0.0, 0.0, 0.0)
-        self.linear_acc_world: Vec3 = Vec3(0.0, 0.0, 0.0)
+        self.q = Quat.identity()
+        self.acc_body = Vec3(0.0, 0.0, 0.0)
+        self.gyro_body = Vec3(0.0, 0.0, 0.0)
+        self.linear_acc_world = Vec3(0.0, 0.0, 0.0)
         self._prev_t_us: int | None = None
 
     @property
-    def calibration(self) -> Calibration:
-        return self._calibration
-
-    @property
-    def calibrated(self) -> bool:
-        return self._calibration.calibrated
-
-    @property
-    def body_calibrated(self) -> bool:
-        return self._calibration.body_calibrated
-
-    @property
-    def gyro_bias(self) -> Vec3:
-        return self._calibration.gyro_bias
-
-    @property
-    def acc_bias(self) -> Vec3:
-        return self._calibration.acc_bias
-
-    @property
-    def body_offset(self) -> Quat:
-        return self._calibration.body_offset
-
-    @property
     def has_samples(self) -> bool:
-        return self._rest.has_samples
+        return self._window.count > 0
 
     @property
     def is_resting(self) -> bool:
-        return self._rest.is_resting(
-            self._calibration.gyro_bias,
-            self._calibration.acc_bias,
+        return self._window.is_resting(
+            self.calibration.gyro_bias,
+            self.calibration.acc_bias,
         )
 
     @property
     def q_body(self) -> Quat:
-        return self._calibration.q_body(self.q)
+        return self.calibration.q_body(self.q)
 
     def calibrate(self) -> bool:
         """Align the quiet window mean up vector with +Z (gravity -Z)."""
-        if not self._rest.steady:
+        if not self._window.steady:
             return False
-        q = self._calibration.calibrate_gravity(
-            self._rest.mean_acc,
-            self._rest.mean_gyro,
+        q = self.calibration.calibrate_gravity(
+            self._window.mean_acc(),
+            self._window.mean_gyro(),
         )
         if q is None:
             return False
@@ -132,7 +107,7 @@ class AttitudeEstimator:
         """Use the current rest pose as the body's flat-on-table reference."""
         if not self.calibrate():
             return False
-        self._calibration.calibrate_body_flat(self.q)
+        self.calibration.calibrate_body_flat(self.q)
         return True
 
     def update(self, t_us, acc, gyro) -> None:
@@ -147,22 +122,22 @@ class AttitudeEstimator:
         if self._prev_t_us is not None:
             dt = (t_us - self._prev_t_us) * 1e-6
             if dt > MAX_GAP_S:
-                self._rest.clear()
+                self._window.clear()
         self._prev_t_us = t_us
-        self._rest.add(acc, gyro)
+        self._window.add(acc, gyro)
 
-        if not self._calibration.calibrated or dt is None or dt <= 0.0:
+        if not self.calibration.calibrated or dt is None or dt <= 0.0:
             return
 
         # Stationary zero-rate update: at rest the gyro measures only its
         # bias. Pull the bias smoothly towards the window mean, all axes.
         if self.is_resting:
-            self._calibration.update_gyro_bias(self._rest.mean_gyro, dt)
+            self.calibration.update_gyro_bias(self._window.mean_gyro(), dt)
 
-        acc_corrected = acc - self._calibration.acc_bias
-        self.q, self._calibration.gyro_bias = self._filter.update(
+        acc_corrected = acc - self.calibration.acc_bias
+        self.q, self.calibration.gyro_bias = self._filter.update(
             self.q,
-            self._calibration.gyro_bias,
+            self.calibration.gyro_bias,
             gyro,
             acc_corrected,
             dt,

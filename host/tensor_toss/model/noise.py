@@ -41,8 +41,6 @@ REST_GYRO_MAX_RAD_S = math.radians(0.5)
 class NoiseLimits:
     """Noise-derived thresholds for one sampling rate."""
 
-    sigma_acc: float
-    sigma_gyro: float
     acc_gate: float
     rest_acc_std: float
     rest_gyro_std: float
@@ -54,8 +52,6 @@ def limits_for_odr(odr_hz: float) -> NoiseLimits:
     sigma_acc = _ACC_NOISE_G * G0 * bandwidth
     sigma_gyro = _GYRO_NOISE_RAD_S * bandwidth
     return NoiseLimits(
-        sigma_acc=sigma_acc,
-        sigma_gyro=sigma_gyro,
         acc_gate=max(_GATE_SIGMAS * sigma_acc, _ACC_GATE_FRACTION * G0),
         rest_acc_std=_REST_STD_SIGMAS * sigma_acc,
         rest_gyro_std=_REST_STD_SIGMAS * sigma_gyro,

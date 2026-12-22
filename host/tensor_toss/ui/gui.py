@@ -112,10 +112,11 @@ class App:
 
     def _format_info(self, est, linear_acc):
         q = est.q_body
+        cal = est.calibration
         lines = [
             f"Sensor S{self.sensor}",
-            f"calibrated: {'yes' if est.calibrated else 'no'}",
-            f"frame: {'body (flat)' if est.body_calibrated else 'sensor'}",
+            f"calibrated: {'yes' if cal.calibrated else 'no'}",
+            f"frame: {'body (flat)' if cal.body_calibrated else 'sensor'}",
             f"rest: {'yes' if est.is_resting else 'no'}",
             "",
             "acc body [m/s^2]",
@@ -123,7 +124,7 @@ class App:
             "gyro body [rad/s]",
             "  " + _vec(est.gyro_body),
         ]
-        if est.calibrated:
+        if cal.calibrated:
             roll, pitch, yaw = q.to_euler_deg()
             lines += [
                 "",

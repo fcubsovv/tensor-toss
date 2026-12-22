@@ -12,10 +12,11 @@ MAX_GAP_S = 0.25
 
 
 class SampleWindow:
-    """Fixed-duration window with O(1) means and standard deviations."""
+    """Fixed-duration window with O(1) statistics and rest checks."""
 
-    def __init__(self, maxlen: int):
-        self.maxlen = max(1, maxlen)
+    def __init__(self, odr_hz: float, limits: NoiseLimits):
+        self.maxlen = max(1, int(round(odr_hz * WINDOW_S)))
+        self._limits = limits
         self._items = deque()
         self._sum_a = [0.0, 0.0, 0.0]
         self._sum_g = [0.0, 0.0, 0.0]
@@ -83,48 +84,20 @@ class SampleWindow:
     def std_gyro(self) -> float:
         return self._max_std(self._sum_g, self._sum_gg)
 
-
-class RestDetector:
-    """Half-second window with quiet-window and rest checks."""
-
-    def __init__(self, odr_hz: float, limits: NoiseLimits):
-        self._window = SampleWindow(int(round(odr_hz * WINDOW_S)))
-        self._limits = limits
-
-    @property
-    def has_samples(self) -> bool:
-        return self._window.count > 0
-
     @property
     def steady(self) -> bool:
         """True when sample spread is consistent with sensor noise."""
-        w = self._window
-        if w.count < 2:
+        if self.count < 2:
             return False
         return (
-            w.std_gyro() <= self._limits.rest_gyro_std
-            and w.std_acc() <= self._limits.rest_acc_std
+            self.std_gyro() <= self._limits.rest_gyro_std
+            and self.std_acc() <= self._limits.rest_acc_std
         )
 
-    @property
-    def mean_acc(self) -> Vec3:
-        return self._window.mean_acc()
-
-    @property
-    def mean_gyro(self) -> Vec3:
-        return self._window.mean_gyro()
-
-    def add(self, acc: Vec3, gyro: Vec3) -> None:
-        self._window.add(acc, gyro)
-
-    def clear(self) -> None:
-        self._window.clear()
-
     def is_resting(self, gyro_bias: Vec3, acc_bias: Vec3) -> bool:
-        w = self._window
-        if not w.full or not self.steady:
+        if not self.full or not self.steady:
             return False
-        if abs(w.mean_gyro() - gyro_bias) > REST_GYRO_MAX_RAD_S:
+        if abs(self.mean_gyro() - gyro_bias) > REST_GYRO_MAX_RAD_S:
             return False
-        a = w.mean_acc() - acc_bias
+        a = self.mean_acc() - acc_bias
         return abs(abs(a) - G0) <= self._limits.acc_gate
