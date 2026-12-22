@@ -18,9 +18,6 @@ bool Recorder::begin(const RecorderConfig& cfg) {
   cfg_ = cfg;
   if (cfg_.sensorCount == 0 || cfg_.sensorCount > PKT_MAX_SENSORS) return false;
 
-  Serial.setTxBufferSize(cfg_.serialTxBuffer);
-  Serial.begin(cfg_.serialBaud);
-
   // All CS lines must be high before any SPI traffic on the shared bus.
   for (uint8_t i = 0; i < cfg_.sensorCount; ++i) {
     Bmi160::prepareCs(cfg_.csPins[i]);
@@ -70,11 +67,12 @@ bool Recorder::applyConfig(const SensorConfig& cfg) {
   return true;
 }
 
-bool Recorder::start() {
-  if (!begun_ || recording_) return false;
+bool Recorder::start(PacketSink* sink) {
+  if (!begun_ || recording_ || sink == nullptr) return false;
 
   xSemaphoreTake(pollMutex_, portMAX_DELAY);
 
+  sink_ = sink;
   seq_ = 0;
   packetsEnqueued_ = 0;
   packetsWritten_ = 0;
@@ -117,8 +115,8 @@ void Recorder::stop() {
   StopPayload st{};
   st.packetsEnqueued = packetsEnqueued_;
   st.packetsDropped = packetsDropped_;
-  st.durationUs = nowRelUs();
   const uint32_t now = nowRelUs();
+  st.durationUs = now;
   enqueuePacket(PKT_TYPE_STOP, PKT_SENSOR_NONE, now, now, 0,
                 reinterpret_cast<const uint8_t*>(&st), sizeof(st), 0, kControlWaitMs);
 
@@ -129,7 +127,7 @@ void Recorder::stop() {
          (millis() - waitStart) < kDrainTimeoutMs) {
     delay(2);
   }
-  Serial.flush();
+  if (sink_ != nullptr) sink_->flush();
 }
 
 void Recorder::acquisitionTaskEntry(void* arg) {
@@ -178,7 +176,9 @@ void Recorder::senderLoop() {
     const size_t n = xMessageBufferReceive(queue_, rxPacket_, sizeof(rxPacket_),
                                            pdMS_TO_TICKS(50));
     if (n == 0) continue;
-    Serial.write(rxPacket_, n);
+    if (sink_ == nullptr || !sink_->send(rxPacket_, n)) {
+      packetsDropped_ = packetsDropped_ + 1;
+    }
     packetsWritten_ = packetsWritten_ + 1;
   }
 }

@@ -8,9 +8,12 @@
 tensor-toss/                 PlatformIO-проект прошивки ESP32
   platformio.ini
   src/
-    main.cpp                 USB-команды: info / set / start / stop
-    config.h                 пины платы и дефолты прошивки
-    recorder.h/.cpp          SPI-шина, опрос FIFO, очередь, бинарный поток
+    main.cpp                 USB и WiFi UDP: приём команд и запуск Recorder
+    commands.h/.cpp          общий обработчик команд info / set / start / stop
+    config.h                 пины, дефолты и параметры WiFi
+    recorder.h/.cpp          SPI-шина, опрос FIFO, очередь, отправка в PacketSink
+    packet_sink.h            интерфейс приёмника бинарных пакетов
+    wifi_udp.h/.cpp          WiFi STA + UDP: команды и отправка пакетов
     Bmi160.h/.cpp            драйвер датчика, конфиг, readback-проверка
     bmi160_regs.h            карта регистров BMI160
     protocol.h               формат пакетов ESP32 -> host
@@ -20,7 +23,8 @@ host/
     protocol.py              пакеты, CRC-16, разбор потока
     bmi160.py                кадры FIFO BMI160 -> СИ (м/с², рад/с)
     math3d.py                векторная и кватернионная алгебра
-    link.py                  автоопределение порта, команды, приём пакетов
+    transport.py             транспорты USB serial и WiFi UDP (+ discovery)
+    link.py                  команды, разбор потока, Link поверх транспорта
     attitude.py              фильтр Махони (гироскоп + акселерометр) и линейное ускорение
     viewer3d.py              3D-виджет Tkinter (только отрисовка)
     gui.py                   окно: выбор датчика, калибровка, 3D-вид, поток
@@ -34,7 +38,8 @@ host/
 ## Железо
 
 - SPI: `SCK=18`, `MISO=19`, `MOSI=23`; CS датчиков: `16`, `17`, `21`.
-- Питание ESP32 от USB, скорость порта по умолчанию `921600`.
+- Питание ESP32 от USB или автономного источника; USB также нужен для
+  прошивки и отладки, скорость порта по умолчанию `921600`.
 - Дефолты датчиков: `ODR 800 Гц`, `acc ±16g`, `gyro ±2000 dps`,
   фильтры `normal`, `fifo_time=0`. Меняются либо командами `set`, либо
   аргументами host-CLI; пины/дефолты — в `tensor-toss/src/config.h`.
@@ -68,14 +73,47 @@ stop                       -> остановка, STOP-пакет, затем "O
 (`osr4/osr2/normal`), `fifo_time` (`0/1`). Во время записи `set`/`start`
 отвечают `ERR busy`.
 
+### WiFi
+
+ESP32 подключается к точке доступа телефона как STA. В `tensor-toss/src/config.h`
+задаются `kWifiSsid`, `kWifiPassword`, `kWifiPort` (по умолчанию `44444`) и
+таймаут подключения. Пустой SSID отключает WiFi. Телефонная точка должна
+работать в диапазоне **2.4 ГГц** (ESP32 не поддерживает 5 ГГц) и не блокировать
+трафик между клиентами.
+
+При старте прошивка печатает в USB Serial:
+
+```
+# ready: odr=800 ...
+# wifi ready: 192.168.x.x port 44444
+```
+
+и сразу готова принимать команды по UDP. Если WiFi не поднялся, USB-управление
+продолжает работать. Поток данных уходит в тот транспорт, из которого пришла
+команда `start`: USB или UDP; одновременно поток не дублируется. Команды по UDP
+текстовые, те же `info`/`set`/`start`/`stop`. Для поиска ESP32 ноутбук может
+отправить broadcast-команду `discover` на `kWifiPort`; ESP32 отвечает
+`OK tensor-toss`, после чего шлёт бинарные пакеты на адрес и порт отправителя.
+Один бинарный пакет — одна UDP-датаграмма.
+
 ## Приём на ноутбуке
 
 ```bash
 pip install -r host/requirements.txt
+
+# USB serial (CH340 определяется автоматически)
 PYTHONPATH=host python3 -m tensor_toss
+
+# WiFi UDP: ESP32 ищется broadcast-запросом discover
+PYTHONPATH=host python3 -m tensor_toss --wifi
+
+# если broadcast не проходит, указать IP ESP32 явно
+PYTHONPATH=host python3 -m tensor_toss --wifi --host 192.168.43.123
 ```
 
-Порт CH340 определяется автоматически; при нескольких портах — `--port`.
+Порт CH340 для USB определяется автоматически; при нескольких портах — `--port`.
+Для WiFi при нескольких ESP32 или если телефонная точка фильтрует broadcast,
+используй `--host IP` и при необходимости `--wifi-port PORT`.
 Живой вывод обновляется 5 раз в секунду: последние значения по каждому датчику
 в `м/с²` и `рад/с`, измеренная частота, счётчики пропущенных пакетов и CRC.
 `Ctrl-C` корректно останавливает запись.
@@ -91,6 +129,9 @@ PYTHONPATH=host python3 -m tensor_toss --csv capture.csv
 
 # окно с 3D-визуализацией ориентации и линейного ускорения
 PYTHONPATH=host python3 -m tensor_toss --gui
+
+# то же окно по WiFi
+PYTHONPATH=host python3 -m tensor_toss --wifi --gui
 ```
 
 Для окна нужен `tkinter` (входит в Python; на Debian/Ubuntu при

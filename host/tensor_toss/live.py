@@ -6,7 +6,8 @@ import sys
 import time
 
 from . import bmi160, protocol
-from .link import DEFAULT_BAUD, Link, LinkError
+from .link import Link, LinkError, open_link
+from .transport import DEFAULT_BAUD, DEFAULT_UDP_PORT
 
 CSV_HEADER = [
     "t_us", "sensor",
@@ -18,10 +19,17 @@ CSV_HEADER = [
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="python -m tensor_toss",
-        description="Receive raw BMI160 data from the ESP32 over USB in SI units.",
+        description="Receive raw BMI160 data from the ESP32 over USB or WiFi UDP "
+                    "in SI units.",
     )
     p.add_argument("--port", help="serial port (auto-detected if omitted)")
     p.add_argument("--baud", type=int, default=DEFAULT_BAUD)
+    p.add_argument("--wifi", action="store_true",
+                   help="use WiFi UDP instead of USB serial")
+    p.add_argument("--host",
+                   help="ESP32 IP/host for --wifi (default: UDP broadcast discovery)")
+    p.add_argument("--wifi-port", type=int, default=DEFAULT_UDP_PORT,
+                   help=f"ESP32 UDP port (default: {DEFAULT_UDP_PORT})")
     p.add_argument("--acc-range", choices=list(bmi160.ACC_RANGES))
     p.add_argument("--gyro-range", choices=list(bmi160.GYR_RANGES))
     p.add_argument("--odr", choices=list(bmi160.ODR_CODES))
@@ -129,6 +137,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.refresh <= 0:
         print("error: --refresh must be positive", file=sys.stderr)
         return 2
+    if not 0 < args.wifi_port < 65536:
+        print("error: --wifi-port must be in 1..65535", file=sys.stderr)
+        return 2
+    if args.host and not args.wifi:
+        print("error: --host requires --wifi", file=sys.stderr)
+        return 2
     set_cmd = build_set_command(args)
     if args.gui:
         try:
@@ -144,12 +158,12 @@ def main(argv: list[str] | None = None) -> int:
 
     stats = {"lost": 0}
     try:
-        with Link(args.port, args.baud) as link:
+        with open_link(args) as link:
             link.stop()  # make sure the firmware is idle
             if set_cmd is not None:
                 link.command(set_cmd)
             stream = link.start_stream()
-            print(f"# {link.port} @ {args.baud}: {bmi160.describe_config(stream.info)}")
+            print(f"# {link.description}: {bmi160.describe_config(stream.info)}")
             stop_info = None
             try:
                 run_live(link, stream, args, stats, csv_writer, csv_file)

@@ -8,7 +8,7 @@ import tkinter as tk
 
 from . import bmi160, protocol
 from .attitude import AttitudeEstimator
-from .link import Link, LinkError
+from .link import LinkError, LinkTimeout, open_link
 from .math3d import add, quat_to_euler_deg, scale
 from .viewer3d import Viewer3D
 
@@ -51,9 +51,9 @@ class _FrameAverage:
         return avg
 
 
-def _stream_worker(port, baud, set_cmd, out_queue, stop_event):
+def _stream_worker(args, set_cmd, out_queue, stop_event):
     try:
-        with Link(port, baud) as link:
+        with open_link(args) as link:
             link.stop()
             if set_cmd is not None:
                 link.command(set_cmd)
@@ -64,14 +64,12 @@ def _stream_worker(port, baud, set_cmd, out_queue, stop_event):
                 while not stop_event.is_set():
                     try:
                         pkt = link.read_packet(timeout=0.2)
-                    except LinkError as e:
+                    except LinkTimeout:
                         if stop_event.is_set():
                             break
-                        if "timeout waiting for data packet" in str(e):
-                            if time.monotonic() - last_data > _NO_DATA_TIMEOUT_S:
-                                raise LinkError("no data from device")
-                            continue
-                        raise
+                        if time.monotonic() - last_data > _NO_DATA_TIMEOUT_S:
+                            raise LinkError("no data from device")
+                        continue
                     last_data = time.monotonic()
                     if pkt.type == protocol.PKT_DATA:
                         samples = stream.samples(pkt)
@@ -150,7 +148,7 @@ class App:
 
         self.worker = threading.Thread(
             target=_stream_worker,
-            args=(args.port, args.baud, set_cmd, self.queue, self.stop_event),
+            args=(args, set_cmd, self.queue, self.stop_event),
             daemon=True,
         )
         self.worker.start()

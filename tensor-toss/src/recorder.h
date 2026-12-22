@@ -8,6 +8,7 @@
 #include "freertos/message_buffer.h"
 
 #include "Bmi160.h"
+#include "packet_sink.h"
 #include "protocol.h"
 
 struct RecorderConfig {
@@ -18,20 +19,19 @@ struct RecorderConfig {
   uint8_t  csPins[PKT_MAX_SENSORS] = {0, 0, 0};
   uint32_t spiClockHz = 8000000;
   SensorConfig sensor;
-  uint32_t serialBaud = 921600;
-  uint32_t serialTxBuffer = 8192;
   uint32_t pollPeriodMs = 20;
   size_t   queueBytes = 64 * 1024;
 };
 
-// Owns the SPI bus, the sensors and the USB binary stream.
+// Owns the SPI bus, the sensors and the binary packet queue.
 class Recorder {
 public:
   bool begin(const RecorderConfig& cfg);
   bool applyConfig(const SensorConfig& cfg);
 
   // START packet is the acknowledgement of start(); STOP + text "OK" of stop().
-  bool start();
+  // sink is used for all packets until the next start().
+  bool start(PacketSink* sink);
   void stop();
 
   bool isRecording() const { return recording_; }
@@ -59,6 +59,7 @@ private:
   TaskHandle_t          acqTask_ = nullptr;
   TaskHandle_t          sendTask_ = nullptr;
 
+  PacketSink*       sink_ = nullptr;
   volatile bool     recording_ = false;
   bool              begun_ = false;
   int8_t            failedSensor_ = -1;

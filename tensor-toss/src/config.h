@@ -18,6 +18,12 @@ constexpr uint32_t kSerialTxBuffer = 8192;
 constexpr uint32_t kPollPeriodMs  = 20;
 constexpr size_t   kQueueBytes    = 64 * 1024;
 
+// Phone hotspot credentials. Fill in before flashing; empty SSID disables WiFi.
+constexpr const char* kWifiSsid = "";
+constexpr const char* kWifiPassword = "";
+constexpr uint16_t kWifiPort = 44444;
+constexpr uint32_t kWifiConnectTimeoutMs = 15000;
+
 inline RecorderConfig makeRecorderConfig() {
   RecorderConfig cfg;
   cfg.sckPin = kSckPin;
@@ -26,8 +32,6 @@ inline RecorderConfig makeRecorderConfig() {
   cfg.sensorCount = kSensorCount;
   for (uint8_t i = 0; i < kSensorCount; ++i) cfg.csPins[i] = kCsPins[i];
   cfg.spiClockHz = kSpiClockHz;
-  cfg.serialBaud = kSerialBaud;
-  cfg.serialTxBuffer = kSerialTxBuffer;
   cfg.pollPeriodMs = kPollPeriodMs;
   cfg.queueBytes = kQueueBytes;
   // cfg.sensor keeps SensorConfig defaults: 800 Hz, 16g, 2000dps, normal, no FIFO time.
