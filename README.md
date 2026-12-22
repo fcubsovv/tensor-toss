@@ -7,29 +7,41 @@
 ```
 tensor-toss/                 PlatformIO-проект прошивки ESP32
   platformio.ini
+  scripts/
+    gen_wifi_config.py       генерация wifi_config.h из WIFI_SSID/WIFI_PASSWORD
   src/
     main.cpp                 USB и WiFi UDP: приём команд и запуск Recorder
-    commands.h/.cpp          общий обработчик команд info / set / start / stop
     config.h                 пины, дефолты и параметры WiFi
-    recorder.h/.cpp          SPI-шина, опрос FIFO, очередь, отправка в PacketSink
-    packet_sink.h            интерфейс приёмника бинарных пакетов
-    wifi_udp.h/.cpp          WiFi STA + UDP: команды и отправка пакетов
-    Bmi160.h/.cpp            драйвер датчика, конфиг, readback-проверка
-    bmi160_regs.h            карта регистров BMI160
     protocol.h               формат пакетов ESP32 -> host
+    packet_sink.h            интерфейс приёмника бинарных пакетов
+    bmi160/
+      Bmi160.h/.cpp          драйвер датчика, конфиг, readback-проверка
+      bmi160_regs.h          карта регистров BMI160
+      sensor_config.h/.cpp   диапазоны/ODR/фильтры и их текстовый разбор
+    recorder/
+      recorder.h/.cpp        SPI-шина, опрос FIFO, очередь, отправка в PacketSink
+    commands/
+      commands.h/.cpp        общий обработчик команд info / set / start / stop
+    wifi/
+      wifi_udp.h/.cpp        WiFi STA + UDP: команды и отправка пакетов
 host/
   requirements.txt           pyserial
   tensor_toss/
-    protocol.py              пакеты, CRC-16, разбор потока
-    bmi160.py                кадры FIFO BMI160 -> СИ (м/с², рад/с)
-    math3d.py                векторная и кватернионная алгебра
-    transport.py             транспорты USB serial и WiFi UDP (+ discovery)
-    link.py                  команды, разбор потока, Link поверх транспорта
-    attitude.py              фильтр Махони (гироскоп + акселерометр) и линейное ускорение
-    viewer3d.py              3D-виджет Tkinter (только отрисовка)
-    gui.py                   окно: выбор датчика, калибровка, 3D-вид, поток
-    live.py                  CLI: живой вывод в СИ, CSV или --gui
     __main__.py              python -m tensor_toss
+    live.py                  CLI: живой вывод в СИ, CSV или --gui
+    device/
+      protocol.py            пакеты, CRC-16, разбор потока
+      bmi160.py              кадры FIFO BMI160 -> СИ (м/с², рад/с)
+      transport.py           транспорты USB serial и WiFi UDP (+ discovery)
+      link.py                команды, разбор потока, Link поверх транспорта
+    model/
+      math3d.py              векторная и кватернионная алгебра
+      attitude.py            фильтр Махони (гироскоп + акселерометр) и ускорение
+    ui/
+      viewer3d.py            3D-виджет Tkinter (только отрисовка)
+      frame_average.py       среднее ускорение за кадр отрисовки
+      stream.py              фоновый поток: связь и декодирование выборок
+      gui.py                 окно: выбор датчика, калибровка, 3D-вид, поток
 ```
 
 Старые материалы (`microcontroller/`, `get_info.py`) пока оставлены как есть.
@@ -75,11 +87,19 @@ stop                       -> остановка, STOP-пакет, затем "O
 
 ### WiFi
 
-ESP32 подключается к точке доступа телефона как STA. В `tensor-toss/src/config.h`
-задаются `kWifiSsid`, `kWifiPassword`, `kWifiPort` (по умолчанию `44444`) и
-таймаут подключения. Пустой SSID отключает WiFi. Телефонная точка должна
-работать в диапазоне **2.4 ГГц** (ESP32 не поддерживает 5 ГГц) и не блокировать
-трафик между клиентами.
+ESP32 подключается к точке доступа телефона как STA. При сборке PlatformIO
+запускает `scripts/gen_wifi_config.py`, который берёт SSID/пароль из переменных
+окружения `WIFI_SSID` и `WIFI_PASSWORD` и генерирует заголовок
+`.pio/generated/wifi_config.h` (`.pio` уже в gitignore). Пример:
+
+```bash
+WIFI_SSID="phone hotspot" WIFI_PASSWORD="secret" pio run -t upload
+```
+
+Если переменные не заданы, WiFi отключается. `kWifiPort` (по умолчанию
+`44444`) и таймаут подключения задаются в `tensor-toss/src/config.h`.
+Телефонная точка должна работать в диапазоне **2.4 ГГц** (ESP32 не
+поддерживает 5 ГГц) и не блокировать трафик между клиентами.
 
 При старте прошивка печатает в USB Serial:
 
@@ -178,8 +198,8 @@ on SO(3)) — стандартной моделью объединения ги�
 (roll/pitch) корректируется гравитацией, когда акселерометр валиден.
 Акселерометр не различает гравитацию и линейное ускорение, поэтому при
 движении линейное ускорение и коррекция ориентации — приближённые.
-Модуль `viewer3d.py` отвечает только за отрисовку, `attitude.py` — за фильтр
-и линейное ускорение.
+Модуль `ui/viewer3d.py` отвечает только за отрисовку, `model/attitude.py` —
+за фильтр и линейное ускорение.
 
 ## Синхронизация
 
