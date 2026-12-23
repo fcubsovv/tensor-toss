@@ -23,8 +23,9 @@ personal_tech/VPV_personal_tech.pdf  личный технический пла�
 tensor-toss/                  прошивка ESP32 (PlatformIO): 3 × BMI160 SPI/FIFO,
                               USB serial и WiFi UDP
 host/tensor_toss/             приём на ноутбуке: CLI, CSV, 3D-визуализация
-analysis/vpv/                 Python-пакет обработки
-analysis/tests/               синтетические тесты ядра
+body/                         офлайн-ядро модели тела (чистая физика):
+                              tensor.py, model.py, flight.py, scale.py, io.py,
+                              simulate.py, tests/, examples/
 templates/                    шаблоны журнала экспериментов и паспорта тела
 microcontroller/              ранний прототип прошивки (reference)
 get_info.py                   ранний парсер бинарного потока microcontroller/
@@ -39,12 +40,16 @@ AGENTS.md                     рабочие принципы проекта
 
 ```bash
 cd tensor-toss-fisoiia
-PYTHONPATH=analysis python3 analysis/tests/test_synthetic.py
+pip install -r body/requirements.txt
+PYTHONPATH=. python3 body/tests/test_body.py
+PYTHONPATH=. python3 body/examples/demo.py
 ```
 
-Проверяются: идентификация формы тензора инерции двумя методами, локализация ЦМ,
-взаимная калибровка поворотов/расстояний датчиков, детектор нежёсткости,
-маятник + привязка абсолютного масштаба, эквивалентный бокс, контактная точка.
+Проверяются: алгебра тензора инерции и Штейнера, идентификация формы тензора
+инерции по свободному полёту (включая мульти-окна и автооценку поворотов),
+ЦМ и относительные положения датчиков (устойчивость к общему ускорению),
+масштаб (маятник, трифиляр, крутильный эталон, совместное `lambda+ЦМ`),
+чтение длинного CSV host, эквивалентная геометрия и полный путь до паспорта.
 
 ## Быстрый старт (с железом)
 
@@ -59,26 +64,27 @@ PYTHONPATH=analysis python3 analysis/tests/test_synthetic.py
    Для 3D-визуализации — `--gui`, для WiFi — `--wifi` (подробности ниже).
 4. Разбор:
    ```bash
-   PYTHONPATH=analysis python3 -m vpv.pipeline throw.csv \
-       --acc-range 8g --gyro-range 2000dps --mass 0.30 \
-       --i-axis-measured 0.0042 --out passport_raw.json
+   PYTHONPATH=. python3 body/examples/from_csv.py capture.csv
    ```
-   (Для реальной сборки перед этим нужно подставить калиброванные повороты датчиков
-   — см. `docs/SOFTWARE.md`, раздел про калибровки.)
+   (Пример печатает форму `I_C`, ЦМ, положения датчиков и диагностику. Для
+   реальной сборки нужно вычесть статические смещения и при необходимости
+   передать калиброванные повороты; см. `docs/BODY_MODEL.md` и
+   `docs/SOFTWARE.md`.)
 
 ## Статус
 
-- Работает и проверено на синтетике: `mathutils`, `simulate`, `inertia_id`
-  (включая мульти-окна), `cm_location` (ЦМ и относительные положения датчиков),
-  `body`, `calibration` (повороты/смещения/время), `rigid_check`, `pendulum`
-  (физ. маятник, трифиляр, крутильный эталон, совместное λ+ЦМ), `geometrize`,
-  `impact` (линия действия), `pipeline`, `io_log` (широкий и длинный CSV host).
+- Офлайн-ядро `body/` реализовано и проверено на синтетике: алгебра тензора
+  инерции и `Body`/`SensorArray`, форма `I_C` по одному/нескольким окнам
+  свободного полёта, ЦМ и относительные положения датчиков, автооценка
+  взаимных поворотов, физический маятник, трифиляр, крутильный эталон,
+  совместное `lambda+ЦМ`, эквивалентная геометрия, чтение длинного CSV host,
+  синтетический генератор полёта.
 - Прошивка `tensor-toss/` и приём `host/tensor_toss/` реализованы: SPI/FIFO
   3 × BMI160, бинарный поток с CRC, USB serial и WiFi UDP, калибровки и
   3D-визуализация.
-- Каркасы с формулами, требующие проверки на реальных данных: `segmentation`
-  (пороги фаз), `rolling_surface`, `granular`, визуализация/анимация (нужен
-  matplotlib; не входит в обязательные зависимости).
+- Сознательно не входили в минимальное ядро `body/`: статическая/6-позиционная
+  калибровка, сегментация сырых записей, временные сдвиги, удары, качение,
+  сыпучие тела, CLI и графики. Это следующие шаги после первых реальных логов.
 - Это именно скелет и расчётное ядро, а не финальный отчёт.
 
 ## Документация, офлайн-анализ и legacy
@@ -88,17 +94,17 @@ PYTHONPATH=analysis python3 analysis/tests/test_synthetic.py
   протоколы измерений; `docs/SOFTWARE.md` — архитектура софта и форматы
   данных; `docs/EQUIPMENT_UPDATE.md` — питание, провода и учёт ядра.
 - `personal_tech/VPV_personal_tech.tex` (и `.pdf`) — личный технический план.
-- `analysis/vpv/` — офлайн-ядро паспорта тела: тензор инерции, ЦМ датчиков,
-  калибровки, маятник, удары, эквивалентная геометрия. Проверка на синтетике:
+- `body/` — офлайн-ядро паспорта тела: тензор инерции, ЦМ датчиков, масштаб.
+  Проверка на синтетике и демо:
 
   ```bash
-  PYTHONPATH=analysis python3 analysis/tests/test_synthetic.py
-  PYTHONPATH=analysis python3 analysis/scripts/synthetic_demo.py
+  PYTHONPATH=. python3 body/tests/test_body.py
+  PYTHONPATH=. python3 body/examples/demo.py
   ```
 
-  `analysis/io_log.py` читает старый широкий CSV-формат прошивки
-  (`t_us,s0_ax,...`); текущий host пишет длинный CSV
-  (`t_us,sensor,ax_m_s2,...`), поэтому для новых записей нужен адаптер.
+  `body/io.py` читает длинный CSV текущего host
+  (`t_us,sensor,ax_m_s2,...`) и приводит датчики к общей временной сетке.
+  Старый широкий CSV прошивки и бинарные пакеты в новое ядро не входят.
 - `templates/` — шаблоны журнала экспериментов и паспорта тела.
 - `microcontroller/` и `get_info.py` — legacy-прототип: SPI-логгер и парсер
   его бинарного потока; актуальные прошивка и приём — в `tensor-toss/` и
