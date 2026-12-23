@@ -17,6 +17,7 @@ docs/PLAN.md                  общий план, эксперименты, т�
 docs/THEORY.md                вся математика, наблюдаемость, бюджет ошибок
 docs/SETUP_AND_PROTOCOLS.md   BOM, сборка, протоколы измерений, безопасность
 docs/SOFTWARE.md              архитектура софта, формат данных, что уже работает
+docs/BODY_MODEL.md            системы координат, тензор инерции, масштаб, минимум измерений
 docs/EQUIPMENT_UPDATE.md      уточнение под заказ: батарея/плата, AWG30, учёт ядра
 personal_tech/VPV_personal_tech.pdf  личный технический план (полный, не для показа)
 tensor-toss/                  прошивка ESP32 (PlatformIO): 3 × BMI160 SPI/FIFO,
@@ -67,9 +68,11 @@ PYTHONPATH=analysis python3 analysis/tests/test_synthetic.py
 
 ## Статус
 
-- Работает и проверено на синтетике: `mathutils`, `simulate`, `inertia_id`,
-  `cm_location`, `calibration` (повороты/смещения/время), `rigid_check`,
-  `pendulum`, `geometrize`, `impact` (линия действия), `pipeline`, `io_log`.
+- Работает и проверено на синтетике: `mathutils`, `simulate`, `inertia_id`
+  (включая мульти-окна), `cm_location` (ЦМ и относительные положения датчиков),
+  `body`, `calibration` (повороты/смещения/время), `rigid_check`, `pendulum`
+  (физ. маятник, трифиляр, крутильный эталон, совместное λ+ЦМ), `geometrize`,
+  `impact` (линия действия), `pipeline`, `io_log` (широкий и длинный CSV host).
 - Прошивка `tensor-toss/` и приём `host/tensor_toss/` реализованы: SPI/FIFO
   3 × BMI160, бинарный поток с CRC, USB serial и WiFi UDP, калибровки и
   3D-визуализация.
