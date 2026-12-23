@@ -1,0 +1,93 @@
+"""Публичный фасад офлайн-ядра модели тела.
+
+Слои: core (данные и математика) <- identification/scaling (оценки) <-
+experiment (сегментация, кампания, отчёт); io и simulation независимы.
+"""
+
+from .core.flight import Flight
+from .core.model import Body, SensorArray
+from .core.tensor import (
+    INERTIA_BASIS,
+    Principal,
+    equivalent_box,
+    equivalent_ellipsoid,
+    from_components,
+    principal,
+    radii_of_gyration,
+    rotate,
+    shift,
+    to_components,
+)
+from .experiment.campaign import Campaign, PendulumRecord
+from .experiment.report import build_report, format_markdown, jsonable
+from .experiment.segment import (
+    FlightSegmentConfig,
+    OscillationSegmentConfig,
+    Segment,
+    SegmentSearch,
+    search_flight,
+    search_oscillation,
+)
+from .identification.fit import FlightFit, fit_flights
+from .io.csv import flight_from_channels, load_host_csv, write_host_csv
+from .scaling.inertia import (
+    ScaleResult,
+    scale_inertia,
+    torsion_constant,
+    torsion_moment,
+    trifilar_moment,
+)
+from .scaling.oscillation import (
+    AxisMoment,
+    Oscillation,
+    axis_from_gyro,
+    fit_oscillation,
+    physical_pendulum,
+)
+from .scaling.pendulum import PendulumAxis, pendulum_scale
+from .simulation.flight import simulate_flight
+
+__all__ = [
+    "AxisMoment",
+    "Body",
+    "Campaign",
+    "Flight",
+    "FlightFit",
+    "FlightSegmentConfig",
+    "INERTIA_BASIS",
+    "Oscillation",
+    "OscillationSegmentConfig",
+    "PendulumAxis",
+    "PendulumRecord",
+    "Principal",
+    "ScaleResult",
+    "Segment",
+    "SegmentSearch",
+    "SensorArray",
+    "axis_from_gyro",
+    "build_report",
+    "equivalent_box",
+    "equivalent_ellipsoid",
+    "fit_flights",
+    "fit_oscillation",
+    "flight_from_channels",
+    "format_markdown",
+    "from_components",
+    "jsonable",
+    "load_host_csv",
+    "pendulum_scale",
+    "physical_pendulum",
+    "principal",
+    "radii_of_gyration",
+    "rotate",
+    "scale_inertia",
+    "search_flight",
+    "search_oscillation",
+    "shift",
+    "simulate_flight",
+    "to_components",
+    "write_host_csv",
+    "torsion_constant",
+    "torsion_moment",
+    "trifilar_moment",
+]

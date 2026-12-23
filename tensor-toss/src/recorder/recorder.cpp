@@ -30,9 +30,11 @@ int measureCsPulldown(uint8_t csPin) {
   return level;
 }
 
-StartPayload makeStartPayload(uint8_t sensorCount, const SensorConfig& sensor) {
+StartPayload makeStartPayload(uint8_t sensorCount, uint8_t sensorMask,
+                              const SensorConfig& sensor) {
   StartPayload sp{};
   sp.sensorCount = sensorCount;
+  sp.sensorMask = sensorMask;
   sp.odrCode = static_cast<uint8_t>(sensor.odr);
   sp.accRange = static_cast<uint8_t>(sensor.accRange);
   sp.gyrRange = static_cast<uint8_t>(sensor.gyrRange);
@@ -49,6 +51,11 @@ StartPayload makeStartPayload(uint8_t sensorCount, const SensorConfig& sensor) {
 
 bool Recorder::begin(const RecorderConfig& cfg) {
   cfg_ = cfg;
+  activeMask_ = 0;
+  activeCount_ = 0;
+  failedMask_ = 0;
+  failedSensor_ = -1;
+  failedChipId_ = 0;
   if (cfg_.sensorCount == 0 || cfg_.sensorCount > PKT_MAX_SENSORS) return false;
 
   // All CS lines must be high before any SPI traffic on the shared bus.
@@ -57,23 +64,23 @@ bool Recorder::begin(const RecorderConfig& cfg) {
   }
   SPI.begin(cfg_.sckPin, cfg_.misoPin, cfg_.mosiPin);
 
-  int8_t firstFailed = -1;
   for (uint8_t i = 0; i < cfg_.sensorCount; ++i) {
-    if (!imu_[i].begin(SPI, cfg_.csPins[i], cfg_.spiClockHz, cfg_.sensor)) {
-      const uint8_t id = imu_[i].readChipId();
-      Serial.printf("# sensor %d (cs=%d): init failed, chip_id=0x%02X\n",
-                    i, cfg_.csPins[i], id);
-      if (firstFailed < 0) {
-        firstFailed = static_cast<int8_t>(i);
-        failedChipId_ = id;
-      }
-      printSensorDiagnostic(Serial, i);
+    if (imu_[i].begin(SPI, cfg_.csPins[i], cfg_.spiClockHz, cfg_.sensor)) {
+      activeMask_ |= static_cast<uint8_t>(1u << i);
+      ++activeCount_;
+      continue;
     }
+    const uint8_t id = imu_[i].readChipId();
+    failedMask_ |= static_cast<uint8_t>(1u << i);
+    Serial.printf("# sensor %d (cs=%d): init failed, chip_id=0x%02X\n",
+                  i, cfg_.csPins[i], id);
+    if (failedSensor_ < 0) {
+      failedSensor_ = static_cast<int8_t>(i);
+      failedChipId_ = id;
+    }
+    printSensorDiagnostic(Serial, i);
   }
-  if (firstFailed >= 0) {
-    failedSensor_ = firstFailed;
-    return false;
-  }
+  if (activeCount_ == 0) return false;
 
   queue_ = xMessageBufferCreate(cfg_.queueBytes);
   pollMutex_ = xSemaphoreCreateMutex();
@@ -147,12 +154,19 @@ void Recorder::probePin(uint8_t csPin, Print& out) {
 bool Recorder::applyConfig(const SensorConfig& cfg) {
   if (!begun_ || recording_) return false;
   for (uint8_t i = 0; i < cfg_.sensorCount; ++i) {
-    if (!imu_[i].applyConfig(cfg)) {
+    if (!(activeMask_ & static_cast<uint8_t>(1u << i))) continue;
+    if (imu_[i].applyConfig(cfg)) continue;
+    failedMask_ |= static_cast<uint8_t>(1u << i);
+    activeMask_ &= static_cast<uint8_t>(~(1u << i));
+    --activeCount_;
+    if (failedSensor_ < 0) {
       failedSensor_ = static_cast<int8_t>(i);
       failedChipId_ = imu_[i].readChipId();
-      return false;
     }
+    Serial.printf("# sensor %d (cs=%d): config failed, disabled\n",
+                  i, cfg_.csPins[i]);
   }
+  if (activeCount_ == 0) return false;
   cfg_.sensor = cfg;
   return true;
 }
@@ -170,10 +184,14 @@ bool Recorder::start(PacketSink* sink) {
   packetsDropped_ = 0;
   tStartUs_ = esp_timer_get_time();
 
-  StartPayload sp = makeStartPayload(cfg_.sensorCount, cfg_.sensor);
-  for (uint8_t i = 0; i < cfg_.sensorCount; ++i) imu_[i].flushFifo();
+  StartPayload sp = makeStartPayload(activeCount_, activeMask_, cfg_.sensor);
   for (uint8_t i = 0; i < cfg_.sensorCount; ++i) {
-    sp.startSensorTime[i] = imu_[i].readSensorTime();
+    if (activeMask_ & static_cast<uint8_t>(1u << i)) imu_[i].flushFifo();
+  }
+  for (uint8_t i = 0; i < cfg_.sensorCount; ++i) {
+    if (activeMask_ & static_cast<uint8_t>(1u << i)) {
+      sp.startSensorTime[i] = imu_[i].readSensorTime();
+    }
   }
 
   const bool ok = enqueuePacket(PKT_TYPE_START, PKT_SENSOR_NONE, 0, nowRelUs(), 0,
@@ -244,6 +262,7 @@ void Recorder::acquisitionLoop() {
 
 void Recorder::pollAllSensors() {
   for (uint8_t i = 0; i < cfg_.sensorCount; ++i) {
+    if (!(activeMask_ & static_cast<uint8_t>(1u << i))) continue;
     const uint32_t t0 = nowRelUs();
     const uint32_t st = imu_[i].readSensorTime();
     const size_t n = imu_[i].readFifo(fifoBuf_, sizeof(fifoBuf_));
