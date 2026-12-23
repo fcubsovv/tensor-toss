@@ -12,23 +12,33 @@ from scipy.spatial.transform import Rotation
 from body import (
     AxisMoment,
     Body,
+    Campaign,
+    Flight,
+    FlightSegmentConfig,
+    OscillationSegmentConfig,
     PendulumAxis,
+    PendulumRecord,
     SensorArray,
+    build_report,
     equivalent_box,
     equivalent_ellipsoid,
     fit_flights,
     fit_oscillation,
+    format_markdown,
     load_host_csv,
     pendulum_scale,
     physical_pendulum,
     principal,
     radii_of_gyration,
     scale_inertia,
+    search_flight,
+    search_oscillation,
     shift,
     simulate_flight,
     torsion_constant,
     torsion_moment,
     trifilar_moment,
+    write_host_csv,
 )
 
 
@@ -287,9 +297,159 @@ def test_csv_and_full_passport():
         assert np.allclose(sorted(box.values()), sorted(dims), atol=2e-3)
 
 
+
+
+def _synthetic_throw(fs: float = 800.0):
+    g = 9.80665
+    t = np.arange(0.0, 2.0, 1.0 / fs)
+    acc = np.zeros((2, len(t), 3))
+    gyro = np.zeros((2, len(t), 3))
+    rest = t < 0.5
+    push = (t >= 0.5) & (t < 0.52)
+    flight = (t >= 0.52) & (t < 1.2)
+    impact = (t >= 1.2) & (t < 1.3)
+    settle = t >= 1.3
+    acc[:, rest, 2] = g
+    acc[:, settle, 2] = g
+    acc[:, push, :] = np.array([0.0, 0.0, 3.0 * g])
+    acc[:, flight, :] = np.array([0.1 * g, 0.0, 0.1 * g])
+    acc[:, impact, :] = np.array([0.0, 0.0, 2.5 * g])
+    gyro[:, push, :] = np.array([4.0, 2.0, 1.0])
+    gyro[:, flight, :] = np.array([5.0, -3.0, 2.0])
+    gyro[:, impact, :] = np.array([1.0, 0.0, 0.0])
+    return Flight(t, gyro, acc, (0, 1))
+
+
+def test_segmentation():
+    flight = _synthetic_throw()
+    result = search_flight(flight)
+    assert result.done
+    seg = result.segment
+    assert seg is not None
+    assert seg.markers["launch"] == int(round(0.52 * 800))
+    assert seg.markers["impact"] == int(round(1.2 * 800))
+    assert seg.start > seg.markers["launch"]
+    assert seg.end < seg.markers["impact"]
+    assert 0.55 < seg.diagnostics["flight_duration_s"] < 0.7
+    sliced = seg.slice(flight)
+    assert sliced.n_sensors == 2
+    assert sliced.sensor_ids == (0, 1)
+
+    only_rest = Flight(
+        flight.t[:400], flight.gyro[:, :400], flight.acc[:, :400], (0, 1),
+    )
+    assert search_flight(only_rest).state == "pending"
+    never_rest = Flight(
+        flight.t[:1000],
+        np.zeros((2, 1000, 3)),
+        np.zeros((2, 1000, 3)),
+        (0, 1),
+    )
+    assert search_flight(
+        never_rest, FlightSegmentConfig(max_capture_s=1.0)
+    ).failed
+
+    t = np.arange(0.0, 4.5, 1.0 / 400)
+    omega = 2 * np.pi / 1.1
+    gyro = np.zeros((2, len(t), 3))
+    acc = np.zeros((2, len(t), 3))
+    acc[:, :, 2] = 9.80665
+    moving = (t >= 0.5) & (t < 3.5)
+    tt = t[moving] - 0.5
+    signal = 1.5 * np.exp(-0.25 * tt) * np.cos(omega * tt)
+    gyro[:, moving, :] = np.array([1.0, -2.0, 0.5])[None, :] * signal[:, None]
+    osc = search_oscillation(
+        Flight(t, gyro, acc, (0, 1)),
+        OscillationSegmentConfig(min_oscillation_s=0.5),
+    )
+    assert osc.done
+    assert osc.segment.markers["motion_start"] == int(round(0.5 * 400))
+    assert osc.segment.diagnostics["settled"] is True
+    assert osc.segment.end < len(t)
+
+
+def test_campaign_and_report():
+    mass = 0.4
+    I_true = np.diag([0.0015, 0.0032, 0.0048])
+    rho = np.array([[0.04, 0.01, -0.02], [-0.03, 0.04, 0.02]])
+    rotations = np.array([np.eye(3), _random_rotation(np.random.default_rng(31))])
+    gyro_bias = np.array([[0.001, -0.001, 0.0005], [0.0002, 0.001, -0.0004]])
+    acc_bias = np.array([[0.01, -0.02, 0.015], [-0.01, 0.015, -0.02]])
+    flights = []
+    for k, omega0 in enumerate([np.array([5.0, -7.0, 4.0]),
+                                np.array([-4.0, 6.0, 8.0])]):
+        raw = simulate_flight(
+            I_true, omega0, rho, duration=0.5, fs=800.0,
+            rotations=rotations, gyro_bias=gyro_bias, acc_bias=acc_bias,
+            gyro_noise=0.001, acc_noise=0.01, seed=50 + k,
+        )
+        flights.append(Flight(raw.t, raw.gyro, raw.acc, (1, 2)))
+
+    campaign = Campaign(mass_kg=mass)
+    campaign.set_calibration({1: gyro_bias[0], 2: gyro_bias[1]},
+                             {1: acc_bias[0], 2: acc_bias[1]})
+    for item in flights:
+        campaign.add_flight(item)
+    shape = campaign.fit_shape()
+    assert shape is not None
+    true_norm = np.linalg.eigvalsh(I_true) / np.trace(I_true)
+    assert np.max(np.abs(shape.body.principal().moments - true_norm)) < 1e-3
+
+    t = np.arange(0.0, 5.0, 1 / 400)
+    axis = np.array([1.0, 2.0, 3.0])
+    axis /= np.linalg.norm(axis)
+    distance = 0.12
+    moment_true = float(axis @ I_true @ axis)
+    w0 = np.sqrt(mass * 9.80665 * distance / (moment_true + mass * distance ** 2))
+    signal = np.exp(-0.05 * t) * np.cos(w0 * t)
+    fit = fit_oscillation(t, np.outer(signal, axis))
+    record = PendulumRecord("p1", fit, mass, distance)
+    campaign.add_pendulum(record)
+    scale = campaign.fit_absolute(shape.body)
+    assert scale is not None
+    assert np.allclose(scale.body.inertia, I_true, rtol=5e-3, atol=5e-5)
+    report = build_report(
+        updated_at="2026-01-01T00:00:00+00:00",
+        mass_kg=mass,
+        calibration={"window_s": 1.0},
+        sensor_ids=(1, 2),
+        shape_fit=shape,
+        shape_error=None,
+        scale_result=scale,
+        scale_error=None,
+        throws=[{"label": "throw_001", "diagnostics": {"flight_duration_s": 0.5},
+                 "files": {"window": "attempts/throw_001_window.csv"}}],
+        pendulums=[{"label": "p1", "moment_kg_m2": moment_true,
+                    "sigma_kg_m2": 1e-5, "period_s": fit.period,
+                    "axis_in_B": axis.tolist()}],
+    )
+    text = format_markdown(report)
+    assert "throw_001" in text and "p1" in text
+    assert report["absolute"]["principal_moments"] is not None
+
+
+def test_host_csv_writer_roundtrip():
+    flight = _synthetic_throw()
+    rows = []
+    for sid in range(flight.n_sensors):
+        for k in range(len(flight.t)):
+            rows.append((flight.t[k] * 1e6, sid, tuple(flight.acc[sid, k]),
+                         tuple(flight.gyro[sid, k])))
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "capture.csv"
+        write_host_csv(str(path), rows)
+        loaded = load_host_csv(str(path))
+        assert loaded.n_sensors == 2
+        assert loaded.sensor_ids == (0, 1)
+        assert np.allclose(loaded.t, flight.t, atol=2e-6)
+        assert np.allclose(loaded.acc, flight.acc, atol=1e-5)
+        assert np.allclose(loaded.gyro, flight.gyro, atol=1e-5)
+
+
 if __name__ == "__main__":
     tests = [test_tensor_algebra, test_flight_fit, test_scale_methods,
-             test_csv_and_full_passport]
+             test_csv_and_full_passport, test_segmentation,
+             test_campaign_and_report, test_host_csv_writer_roundtrip]
     for test in tests:
         test()
         print("ok", test.__name__)

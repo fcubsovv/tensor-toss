@@ -1,10 +1,12 @@
 """Device link: text commands and binary packet stream over a transport."""
 
 import time
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 
 from . import protocol
 from .bmi160 import FifoParser, Sample
+from .timing import SensorClock
 from .transport import (
     LinkError,
     LinkTimeout,
@@ -16,22 +18,40 @@ from .transport import (
 _RESEND_INTERVAL_S = 1.0
 _STALL_S = 0.5
 _RECOVER_INTERVAL_S = 0.5
+# How many old sequence numbers we still accept as late (non-duplicate) packets.
+_LATE_WINDOW = 4096
+_SEQ_HALF_RANGE = 1 << 31
 
 
 @dataclass
 class Stream:
     info: protocol.StartInfo
     parsers: dict[int, FifoParser]
+    clocks: dict[int, SensorClock] = field(default_factory=dict)
+
+    def __post_init__(self):
+        if not self.clocks:
+            self.clocks = {
+                sid: SensorClock(
+                    self.info.odr_hz,
+                    start_sensor_time=self.info.start_sensor_time[sid],
+                )
+                for sid in self.parsers
+            }
 
     def samples(self, pkt: protocol.Packet) -> list[tuple[float, Sample]]:
         """Decode one DATA packet into (timestamp_us, Sample) pairs."""
         parser = self.parsers.get(pkt.sensor)
-        samples = parser.feed(pkt.payload) if parser is not None else []
+        clock = self.clocks.get(pkt.sensor)
+        if parser is None or clock is None:
+            return []
+        samples = parser.feed(pkt.payload)
         if not samples:
             return []
-        dt_us = 1e6 / self.info.odr_hz
-        n = len(samples)
-        return [(pkt.t_end_us - (n - 1 - j) * dt_us, s) for j, s in enumerate(samples)]
+        times = clock.sample_times_us(
+            pkt.sensor_time, len(samples), pkt.t_start_us,
+        )
+        return list(zip(times, samples))
 
 
 class Link:
@@ -40,6 +60,8 @@ class Link:
         self.description = transport.description
         self._buf = bytearray()
         self._expected_seq: int | None = None
+        self._accepted: deque[int] = deque()
+        self._accepted_set: set[int] = set()
         self.stats = protocol.StreamStats()
         self.stop_info: protocol.StopInfo | None = None
 
@@ -185,13 +207,19 @@ class Link:
             if pkt is not None:
                 if pkt.type == protocol.PKT_START:
                     info = protocol.parse_start(pkt.payload)
-                    self._expected_seq = (pkt.seq + 1) & 0xFFFFFFFF
+                    self._reset_sequence(pkt.seq)
                     self.stop_info = None
-                    parsers = {
-                        i: FifoParser(info.acc_lsb_per_g, info.gyr_lsb_per_dps)
-                        for i in range(info.sensor_count)
-                    }
-                    return Stream(info=info, parsers=parsers)
+                    parsers = {}
+                    clocks = {}
+                    for sid in protocol.active_sensor_ids(info):
+                        parsers[sid] = FifoParser(
+                            info.acc_lsb_per_g, info.gyr_lsb_per_dps,
+                        )
+                        start_raw = info.start_sensor_time[sid]
+                        clocks[sid] = SensorClock(
+                            info.odr_hz, start_sensor_time=start_raw,
+                        )
+                    return Stream(info=info, parsers=parsers, clocks=clocks)
                 continue
             self._pump_until(deadline)
 
@@ -205,12 +233,45 @@ class Link:
                 raise LinkTimeout("timeout waiting for data packet")
             self._pump_until(deadline)
 
-    def _track_seq(self, pkt: protocol.Packet) -> None:
-        if self._expected_seq is not None:
-            gap = (pkt.seq - self._expected_seq) & 0xFFFFFFFF
-            if gap < 0x80000000:
+    def _reset_sequence(self, start_seq: int) -> None:
+        self._expected_seq = (start_seq + 1) & 0xFFFFFFFF
+        self._accepted.clear()
+        self._accepted_set.clear()
+        self._accepted.append(start_seq)
+        self._accepted_set.add(start_seq)
+
+    def _remember_seq(self, seq: int) -> None:
+        self._accepted.append(seq)
+        self._accepted_set.add(seq)
+        while len(self._accepted) > _LATE_WINDOW:
+            old = self._accepted.popleft()
+            self._accepted_set.discard(old)
+
+    def _accept_seq(self, pkt: protocol.Packet) -> bool:
+        """Filter duplicate packets and update lost/late counters."""
+        if pkt.seq in self._accepted_set:
+            self.stats.duplicates += 1
+            return False
+        if self._expected_seq is None:
+            self._expected_seq = (pkt.seq + 1) & 0xFFFFFFFF
+            self._remember_seq(pkt.seq)
+            return True
+        gap = (pkt.seq - self._expected_seq) & 0xFFFFFFFF
+        if gap < _SEQ_HALF_RANGE:
+            if gap:
                 self.stats.lost += gap
-        self._expected_seq = (pkt.seq + 1) & 0xFFFFFFFF
+            self._expected_seq = (pkt.seq + 1) & 0xFFFFFFFF
+        else:
+            # Опоздавший пакет из уже пройденного окна: принимаем, чтобы
+            # не потерять данные; дубликаты отсечены выше.
+            behind = (self._expected_seq - pkt.seq) & 0xFFFFFFFF
+            if behind > _LATE_WINDOW:
+                self.stats.duplicates += 1
+                return False
+            if self.stats.lost:
+                self.stats.lost -= 1
+        self._remember_seq(pkt.seq)
+        return True
 
     def packets(self, timeout: float = 0.05, on_stall=None):
         """Yield packets (None on idle timeout), recovering after stalls."""
@@ -235,7 +296,8 @@ class Link:
                 stalled = False
                 if on_stall is not None:
                     on_stall(False)
-            self._track_seq(pkt)
+            if not self._accept_seq(pkt):
+                continue
             if pkt.type == protocol.PKT_STOP:
                 self.stop_info = protocol.parse_stop(pkt.payload)
                 return

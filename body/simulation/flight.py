@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .flight import Flight
+from ..core.flight import Flight
 
 
 def _euler_rhs(omega: np.ndarray, inertia: np.ndarray) -> np.ndarray:

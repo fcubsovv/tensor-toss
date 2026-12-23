@@ -14,6 +14,10 @@ void replyConfig(Recorder& recorder, Print& out) {
   out.print(formatSensorConfig(recorder.config()));
   out.print(" recording=");
   out.print(recorder.isRecording() ? 1 : 0);
+  out.printf(" active_mask=0x%02X", recorder.activeMask());
+  if (recorder.failedMask() != 0) {
+    out.printf(" failed_mask=0x%02X", recorder.failedMask());
+  }
   if (!recorder.isReady()) {
     out.print(" ready=0 failed_sensor=");
     out.print(recorder.failedSensor());

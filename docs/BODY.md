@@ -1,0 +1,390 @@
+# Офлайн-ядро `body/`
+
+> [!NOTE]
+> `body/` — чистая физика и алгоритмы над уже синхронизированными данными.
+> На вход — `Flight` или CSV; на выход — форма тензора, ЦМ, геометрия,
+> абсолютный масштаб, отчёты. Никакого serial, GUI, портов и Tkinter здесь нет.
+
+## Слои и зависимости
+
+```mermaid
+flowchart BT
+    CORE["core/<br/>constants · tensor · kinematics · model · flight"]
+    ID["identification/<br/>inertia · geometry · fit"]
+    SC["scaling/<br/>oscillation · inertia · pendulum"]
+    EXP["experiment/<br/>segment · campaign · report"]
+    IO["io/csv.py"]
+    SIM["simulation/flight.py"]
+
+    ID --> CORE
+    SC --> CORE
+    EXP --> CORE
+    EXP --> ID
+    EXP --> SC
+    IO --> CORE
+    SIM --> CORE
+```
+
+```text
+body/
+├── __init__.py              публичный фасад `from body import ...`
+├── core/
+│   ├── constants.py         STANDARD_GRAVITY
+│   ├── tensor.py            I: главные оси, поворот, Штейнер, бокс/эллипсоид
+│   ├── kinematics.py        skew, Wahba, интегрирование ориентации
+│   ├── model.py             Body, SensorArray
+│   └── flight.py            Flight
+├── identification/
+│   ├── inertia.py           форма I_C по моментам импульса
+│   ├── geometry.py          ЦМ и p_i по Ривальсу
+│   └── fit.py               fit_flights: мульти-окна, C_i, смещения
+├── scaling/
+│   ├── oscillation.py       ось, фит колебания, физический маятник
+│   ├── inertia.py           трифиляр, крутильный эталон, scale_inertia
+│   └── pendulum.py          pendulum_scale: λ и ЦМ по 4+ осям
+├── experiment/
+│   ├── segment.py           автовыделение полёта и колебаний
+│   ├── campaign.py          накопление бросков/маятников
+│   └── report.py            summary.json / summary.md
+├── io/csv.py                длинный CSV ↔ Flight
+├── simulation/flight.py     синтетический полёт
+├── tests/test_body.py
+└── examples/{demo,from_csv}.py
+```
+
+<details>
+<summary>Почему форма считается по `gyro[0]`, а не по всем датчикам сразу?</summary>
+
+После оценки/применения поворотов $C_i$ все датчики жёсткого тела видят одну
+и ту же $\omega_B$. Первый активный датчик задаёт систему тела $B$ и начало
+координат; его гироскоп уже содержит всю информацию для уравнения Эйлера.
+Остальные датчики нужны для геометрии, оценки $C_i$ и диагностики
+`rotation_residual`, а не для дублирования формы.
+
+</details>
+
+## Публичный API
+
+```python
+from body import (
+    Body, SensorArray, Flight,
+    fit_flights, fit_oscillation, physical_pendulum,
+    scale_inertia, pendulum_scale, trifilar_moment,
+    torsion_constant, torsion_moment,
+    Campaign, PendulumRecord,
+    search_flight, search_oscillation,
+    load_host_csv, write_host_csv,
+    simulate_flight,
+)
+```
+
+| Группа | Имена | Назначение |
+|---|---|---|
+| Данные | `Flight`, `Body`, `SensorArray`, `Principal` | контейнеры с валидацией форм |
+| Форма/геометрия | `fit_flights`, `FlightFit` | форма `I_C`, ЦМ, `p_i`, `C_i`, диагностика |
+| Колебания | `fit_oscillation`, `axis_from_gyro`, `physical_pendulum`, `Oscillation`, `AxisMoment` | ось, частота, момент маятника |
+| Масштаб | `scale_inertia`, `pendulum_scale`, `trifilar_moment`, `torsion_constant`, `torsion_moment` | абсолютный `I_C` |
+| Сегментация | `search_flight`, `search_oscillation`, конфиги | окна опытов |
+| Кампания | `Campaign`, `PendulumRecord` | накопление и пересчёт |
+| Отчёт | `build_report`, `format_markdown`, `jsonable` | `summary.json/.md` |
+| CSV | `load_host_csv`, `write_host_csv`, `flight_from_channels` | обмен с host |
+| Синтетика | `simulate_flight` | тесты и демо |
+
+## Модель данных
+
+```mermaid
+classDiagram
+    class Flight {
+        t: ndarray (N,)
+        gyro: ndarray (M,N,3)
+        acc: ndarray (M,N,3)
+        sensor_ids: tuple[int] | None
+        n_sensors: int
+        between(start, end)
+    }
+    class Body {
+        inertia: ndarray (3,3)
+        mass: float | None
+        cm: ndarray (3,)
+        sensors: SensorArray | None
+        principal()
+        inertia_about(point)
+        offsets_from_cm()
+        scaled(factor)
+        rotated(R)
+    }
+    class SensorArray {
+        rotations: ndarray (M,3,3)  # C_i: B -> S_i
+        positions: ndarray (M,3)    # p_i в B, p_0=0
+        to_body(v, i)
+        to_sensor(v, i)
+    }
+    class FlightFit {
+        body: Body
+        diagnostics: dict
+    }
+    class Oscillation {
+        omega0, omega0_error, gamma, rms
+        axis: ndarray | None
+        period
+    }
+    class AxisMoment {
+        axis: ndarray
+        moment: float
+        sigma: float
+        label: str
+    }
+    class ScaleResult {
+        body: Body
+        factor: float
+        relative_error: float | None
+        consistency: float | None
+    }
+    Flight --> FlightFit
+    FlightFit --> Body
+    Body --> SensorArray
+```
+
+| Объект | Поля/формы | Единицы/соглашения |
+|---|---|---|
+| `Flight` | `t (N,)`, `gyro (M,N,3)`, `acc (M,N,3)`, `sensor_ids` | `t` в секундах, данные в осях датчиков |
+| `Body` | `inertia (3,3)`, `mass`, `cm (3,)`, `sensors` | `I` относительно ЦМ в `B`, симметризуется в `__post_init__` |
+| `SensorArray` | `rotations (M,3,3)`, `positions (M,3)` | `C_i: B→S_i`; `v_B = v_S @ C_i` |
+| `Principal` | `moments (3,)`, `axes (3,3)` | моменты по возрастанию, столбцы — оси, знак фиксирован |
+| `Oscillation` | `omega0`, `omega0_error`, `gamma`, `rms`, `axis` | рад/с; `axis=None` для скалярного сигнала |
+| `AxisMoment` | `axis`, `moment`, `sigma`, `label` | `axis` единичная, момент относительно ЦМ |
+| `ScaleResult` | `body`, `factor`, `relative_error`, `consistency` | `factor=λ`; `consistency` — разброс/невязка |
+| `Segment` | `start`, `end`, `markers`, `diagnostics` | индексы `[start, end)` в исходном `Flight` |
+| `SegmentSearch` | `state: pending/done/failed`, `segment`, `reason` | результат поиска окна |
+
+## Алгоритмы
+
+### 1. Форма тензора: `identification/inertia.py`
+
+| Шаг | Код | Формула |
+|---|---|---|
+| интегрирование ориентации | `core.kinematics.orientations` | $q_{k+1}=q_k\otimes \exp(\frac12(\omega_k+\omega_{k+1})\Delta t)$ |
+| матрица момента | `shape_system` | $R(t)G(\omega)\theta$, центрирование по времени |
+| мульти-окна | `identify_shape` | каждый блок делится на норму, затем `vstack` |
+| решение | `np.linalg.svd` | последний правый сингулярный вектор |
+| нормировка | `from_components` | знак по $\operatorname{tr}>0$, затем $\operatorname{tr}=1$ |
+
+Диагностика: `shape_rank` (порог $10^{-3}s_0$), `shape_condition = s0/s[-2]`,
+`shape_residual`.
+
+### 2. Геометрия: `identification/geometry.py`
+
+```mermaid
+flowchart LR
+    W["ω(t)"] --> EPS["ε = Savgol(ω, окно 0.04 с, poly 3)"]
+    EPS --> M["M = [ε]× + [ω]×²"]
+    M --> RHO["ρ_i: МНК a_i = M ρ_i"]
+    M --> POS["p_i: МНК (a_i − a_0) = M p_i"]
+    RHO --> CM["c = mean(p_i − ρ_i)"]
+    POS --> CM
+    M --> COND["geometry_condition, cm_residual,<br/>position_residual"]
+```
+
+- Окно Савицкого–Голея по умолчанию `DEFAULT_SAVGOL_TIME_S = 0.04` с,
+  `polyorder=3`, минимум 5 отсчётов.
+- `identify_geometry` принимает список `(t, gyro_body, acc_body)`; для `M=1`
+  `positions=0`, `cm=-ρ_0`.
+- В `fit_flights` окно Савицкого–Голея вычисляется из медианного шага времени:
+  нечётное, ≥ 5.
+
+### 3. Сборка `fit_flights`
+
+| Этап | Что делает |
+|---|---|
+| проверки | одинаковое число датчиков и одинаковые `sensor_ids` во всех окнах |
+| смещения | `gyro_bias`, `acc_bias` формы `(M,3)` в осях датчиков |
+| повороты | если `rotations=None`: Wahba по объединённым `ω_ref` и `ω_i` |
+| приведение к `B` | `v_B = (v_S - bias_S) @ C_i` |
+| форма | `identify_shape` по `gyro[0]` (первый активный датчик) |
+| геометрия | `identify_geometry` по всем датчикам |
+| диагностика | `rotation_residual` = СКО `gyro_i - gyro_0` после приведения |
+
+> [!IMPORTANT]
+> Система тела `B` — оси **первого активного датчика** (строка 0 `Flight`),
+> начало координат — сам этот датчик. `p_0 = 0`.
+
+### 4. Колебания и маятник: `scaling/oscillation.py`
+
+| Функция | Что делает |
+|---|---|
+| `axis_from_gyro` | SVD матрицы `omega_B(t)` → единичная ось; знак по максимальной компоненте |
+| `fit_oscillation` | проекция на ось, FFT-пик + МНК начальных амплитуд, затем `curve_fit` затухающей синусоиды с `offset` и `drift` |
+| `Oscillation` | $\omega_0=\sqrt{\omega_d^2+\gamma^2}$, `period`, ошибка $\omega_0$ из ковариации |
+| `physical_pendulum` | $I_O=mgd/\omega_0^2$, $I_C=I_O-md^2$, `sigma` из ошибки $\omega_0$ и `distance_error` |
+
+$$
+\alpha(t)=e^{-\gamma t}(A\cos\omega_d t+B\sin\omega_d t)+c_0+c_1t.
+$$
+
+Ограничения: минимум 10 отсчётов; нужна 3-осевая `omega` для определения оси;
+момент должен быть положительным.
+
+### 5. Абсолютный масштаб: `scaling/inertia.py`, `pendulum.py`
+
+| Функция | Входы | Выход/поведение |
+|---|---|---|
+| `scale_inertia` | `shape: Body`, `AxisMoment[]`, `mass` | взвешенный МНК по $\lambda$; `relative_error`, `consistency` |
+| `trifilar_moment` | периоды/массы тела и платформы, `R`, `L`, `offset` | $I_C(n)$ с вычитанием платформы и $m e^2$ |
+| `torsion_constant` | `period_ref`, `inertia_ref` | $\kappa=4\pi^2 I_{ref}/T_{ref}^2$ |
+| `torsion_moment` | `period`, `kappa` | $I=\kappa T^2/(4\pi^2)$ |
+| `pendulum_scale` | `shape`, `mass`, `PendulumAxis[]` (≥4), `cm0` | нелинейный МНК по $\lambda,c$; `consistency` = СКО уравнения |
+
+`pendulum_scale` перебирает старты: `cm0`, ноль, среднее pivots и 8 углов
+bbox pivots; границы $\lambda\ge0$; `max_nfev=2000`.
+
+### 6. Сегментация: `experiment/segment.py`
+
+#### Бросок
+
+```mermaid
+stateDiagram-v2
+    [*] --> Rest: ищем rest_mask
+    Rest --> Launch: low_acc 0.04 с после rest_end
+    Launch --> Flight: ждём rest 0.25 с после launch+0.15 с
+    Flight --> Impact: high_acc >1.25g 0.05 с без возобновления low_acc
+    Flight --> SoftImpact: нет пика → конец последнего low_acc
+    Impact --> Done: start=launch+trim, end=impact−trim
+    SoftImpact --> Done
+    Done --> [*]
+    Rest --> Failed: таймаут 6 с
+    Launch --> Failed: таймаут 6 с
+    Flight --> Failed: таймаут 6 с
+```
+
+| Маска/событие | Условие |
+|---|---|
+| `rest_mask` | медиана по датчикам: $\lvert\lvert a\rvert-g\rvert \le 0.15g$ и $\lvert\omega\rvert \le 0.10$ рад/с |
+| `low_acc_mask` | $\lvert a\rvert < 0.65g$ |
+| `high_acc_mask` | $\lvert a\rvert > 1.25g$ |
+| `rest_window_s` | 0.20 с |
+| `flight_confirm_s` | 0.04 с |
+| `min_flight_s` | 0.15 с |
+| `landing_confirm_s` | 0.05 с |
+| `settle_window_s` | 0.25 с |
+| `trim_start_s`, `trim_end_s` | 0.02 с, 0.02 с |
+| `max_capture_s` | 6.0 с |
+| `min_samples` | 5 |
+
+> [!TIP]
+> Мягкая посадка без пика >1.25g: `impact` = конец последнего
+> низкоускоренного участка перед покоем, иначе `settle_start`. Все пороги —
+> поля `FlightSegmentConfig`.
+
+#### Колебания
+
+```mermaid
+stateDiagram-v2
+    [*] --> Waiting
+    Waiting --> Motion: |ω| > 0.05 рад/с 0.05 с
+    Motion --> Oscillating: ищем rest 0.25 с после motion+1.0 с
+    Oscillating --> Done: rest найден
+    Oscillating --> DoneOpen: прошло 15 с → конец записи, settled=false
+    Motion --> Failed: нет движения за 15 с
+```
+
+| Параметр | Значение |
+|---|---|
+| `motion_gyro_min_rad_s` | 0.05 |
+| `rest_gyro_max_rad_s` | 0.02 |
+| `rest_acc_tolerance_g` | 0.15 |
+| `rest_window_s` | 0.25 |
+| `motion_confirm_s` | 0.05 |
+| `min_oscillation_s` | 1.00 |
+| `max_capture_s` | 15.0 |
+| `trim_start_s`, `trim_end_s` | 0 / 0 |
+| `min_samples` | 10 |
+
+### 7. Кампания и отчёт: `experiment/campaign.py`, `report.py`
+
+| Метод `Campaign` | Что делает |
+|---|---|
+| `set_calibration` | копирует смещения по физическим id датчиков |
+| `add_flight` / `add_pendulum` | добавляет окно/запись |
+| `fit_shape` | собирает массив смещений в порядке `sensor_ids` полётов и вызывает `fit_flights` |
+| `fit_absolute` | берёт моменты всех маятников и `scale_inertia` с `effective_mass()` |
+| `effective_mass` | явная масса, иначе масса последнего маятника |
+
+`PendulumRecord(label, fit, mass_kg, distance_m).moment()` → `AxisMoment`.
+
+`build_report` формирует `summary.json` (`vpv.experiment_report.v1`):
+`shape` (тензор tr=1, главные моменты/оси, ЦМ, `p_i`, `C_i`, диагностика),
+`absolute` (абсолютный тензор, главные моменты/оси, `factor`,
+`relative_error`, `consistency`, эквивалентная геометрия), `throws`,
+`pendulums`, `calibration`, `sensor_ids`, ошибки. `jsonable` превращает
+`numpy`/NaN в строгий JSON; `format_markdown` — краткий `summary.md`.
+
+### 8. CSV и синтетика
+
+| Модуль | Детали |
+|---|---|
+| `io/csv.py` | `HOST_CSV_HEADER`, `flight_from_channels`, `load_host_csv`, `write_host_csv`; сортировка, уникальные метки, интерполяция на общую сетку, частота по медианному шагу или `fs` |
+| `simulation/flight.py` | Эйлер RK4, $a_i=\varepsilon\times\rho_i+\omega\times(\omega\times\rho_i)$ (+ `external_acc`), повороты, смещения, шум, `seed`; возвращает `Flight` |
+
+## Как использовать
+
+```python
+from body import AxisMoment, fit_flights, load_host_csv, scale_inertia
+
+flight = load_host_csv("capture.csv")
+fit = fit_flights(flight)
+print(fit.body.principal().moments)      # форма I, tr=1
+print(fit.body.cm, fit.body.sensors.positions)
+print(fit.diagnostics)
+
+scale = scale_inertia(
+    fit.body,
+    [AxisMoment([0, 1, 0], 0.0042, sigma=1e-5)],
+    mass=0.35,
+)
+print(scale.body.principal().moments)    # абсолютный I_C
+```
+
+```python
+from body import Campaign, PendulumRecord, fit_oscillation
+
+campaign = Campaign(mass_kg=0.35)
+campaign.set_calibration(gyro_bias, acc_bias)
+campaign.add_flight(flight)
+fit = campaign.fit_shape()
+record = PendulumRecord("p1", fit_oscillation(t, omega), 0.35, 0.12)
+campaign.add_pendulum(record)
+scale = campaign.fit_absolute(fit.body)
+```
+
+Запуск проверок и примеров:
+
+```bash
+PYTHONPATH=. python3 body/tests/test_body.py
+PYTHONPATH=. python3 body/examples/demo.py
+PYTHONPATH=. python3 body/examples/from_csv.py capture.csv
+```
+
+## Тесты `body/tests/test_body.py`
+
+| Тест | Что проверяет |
+|---|---|
+| `test_tensor_algebra` | Штейнер, главные оси, поворот, `SensorArray`, эквивалентный бокс/эллипсоид, радиусы инерции |
+| `test_flight_fit` | форма `I`, ЦМ, `p_i`, автооценка `C_i`, общее ускорение, вырожденный спин |
+| `test_scale_methods` | фит колебаний, ось, маятник, трифиляр, крутильный эталон, `scale_inertia`, `pendulum_scale` по 4+ осям |
+| `test_csv_and_full_passport` | CSV → `Flight` → форма → масштаб → бокс |
+| `test_segmentation` | окно броска, pending/fail, окно колебаний |
+| `test_campaign_and_report` | накопление с физическими id, форма, масштаб, `summary.md` |
+| `test_host_csv_writer_roundtrip` | запись/чтение длинного CSV |
+
+## Ограничения `body/`
+
+| Чего нет | Что это значит |
+|---|---|
+| 6-позиционная калибровка acc | смещение acc оценивается только вдоль гравитации |
+| Оценка временных сдвигов | синхронизация ограничена `SENSORTIME`/интерполяцией |
+| Аэродинамическая модель | сопротивление даёт систематику в абсолютных `ρ_i`/`cm` |
+| Удары, качение, сыпучее | физика описана в [THEORY.md](THEORY.md), алгоритмов в ядре нет |
+| Bootstrap/доверительные интервалы | есть только точечные диагностики и `sigma` фита |
+| Клиппинг-флаги | нет автоматического исключения насыщенных окон |
+| Трифиляр с неизвестным `e` | `offset` задаётся явно |
+| Реальные логи | проверка пока на синтетике и CSV |
