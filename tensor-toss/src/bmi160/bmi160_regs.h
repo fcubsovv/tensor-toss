@@ -15,9 +15,7 @@
 
 // --- Адреса регистров ---
 #define BMI160_REG_CHIP_ID            0x00
-#define BMI160_REG_DATA_GYR           0x0C   // GX, GY, GZ: 6 байт
-#define BMI160_REG_DATA_ACC           0x12   // AX, AY, AZ: 6 байт
-#define BMI160_REG_SENSORTIME         0x18   // 3 байта
+#define BMI160_REG_SENSORTIME         0x18   // 3 байта, 39.0625 мкс/тик
 #define BMI160_REG_FIFO_LENGTH        0x22   // 2 байта, 11 бит
 #define BMI160_REG_FIFO_DATA          0x24
 #define BMI160_REG_ACC_CONF           0x40
@@ -58,15 +56,13 @@
 #define BMI160_ODR_400HZ              0x0A
 #define BMI160_ODR_800HZ              0x0B
 #define BMI160_ODR_1600HZ             0x0C
-#define BMI160_ODR_3200HZ             0x0D   // только гироскоп
 
 // --- Режим фильтра ---
+#define BMI160_BWP_OSR4               0x00
+#define BMI160_BWP_OSR2               0x01
+#define BMI160_BWP_NORMAL             0x02
 #define BMI160_ACC_BWP_SHIFT          4      // биты [6:4] в ACC_CONF
-#define BMI160_ACC_BWP_NORMAL         0x02
 #define BMI160_GYR_BWP_SHIFT          4      // биты [5:4] в GYR_CONF
-#define BMI160_GYR_BWP_OSR4           0x00
-#define BMI160_GYR_BWP_OSR2           0x01
-#define BMI160_GYR_BWP_NORMAL         0x02
 
 // --- Биты FIFO_CONFIG_1 ---
 #define BMI160_FIFO_GYR_EN            BMI160_BIT(7)
@@ -91,6 +87,7 @@
 
 // --- Паузы ---
 #define BMI160_DELAY_SOFT_RESET_MS    100
+#define BMI160_DELAY_SPI_MODE_MS      10     // пауза после переключения в SPI
 #define BMI160_DELAY_ACC_START_MS     5
 #define BMI160_DELAY_GYR_START_MS     80     // гироскопу нужно около 55 мс
 #define BMI160_DELAY_FIFO_FLUSH_MS    1
