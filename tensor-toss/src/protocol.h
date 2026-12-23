@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 // ============================================================
@@ -32,10 +33,9 @@
 
 #define PKT_FLAG_FIFO_NEAR_FULL   (1u << 0) // FIFO был почти полон: возможна потеря кадров датчиком
 
+#define PKT_MAX_SENSORS           3
 #define PKT_MAX_PAYLOAD           1024     // размер FIFO BMI160
 #define PKT_CRC_SIZE              2
-
-#define PKT_MAX_SENSORS           3
 
 #pragma pack(push, 1)
 
@@ -44,28 +44,26 @@ struct PacketHeader {
   uint8_t  type;         // PKT_TYPE_*
   uint8_t  sensor;       // номер датчика 0..2 или PKT_SENSOR_NONE
   uint32_t seq;          // сквозной номер пакета, начиная с 0
-  uint32_t tStartUs;     // время ESP32 перед чтением sensorTime, мкс от старта
-  uint32_t tEndUs;       // время ESP32 после чтения sensorTime, мкс от старта
+  uint32_t tStartUs;     // время ESP32 перед чтением SENSORTIME и FIFO, мкс от старта
+  uint32_t tEndUs;       // время ESP32 после чтения FIFO, мкс от старта
   uint32_t sensorTime;   // 24-битный SENSORTIME (39.0625 мкс/тик); 0 для START/STOP
   uint16_t payloadLen;
   uint16_t flags;        // PKT_FLAG_*
 };
 
-struct SensorStartInfo {
+struct StartPayload {
+  uint8_t  sensorCount;
   uint8_t  odrCode;          // код ODR в регистрах BMI160
   uint8_t  accRange;         // значение ACC_RANGE
   uint8_t  gyrRange;         // значение GYR_RANGE
+  uint8_t  accFilter;        // значение BWP акселерометра
+  uint8_t  gyrFilter;        // значение BWP гироскопа
+  uint8_t  fifoTime;         // 1, если в FIFO включены кадры SENSORTIME
   uint8_t  reserved;         // запас (заполняется нулём)
   float    accLsbPerG;
   float    gyrLsbPerDps;
-  uint32_t tEspStartUs;      // относительное время ESP32 в момент старта датчика
-  uint32_t startSensorTime;  // 24-битный SENSORTIME сразу после flushFifo()
-};
-
-struct StartPayload {
-  uint8_t         sensorCount;
-  uint64_t        espTimeAtStartUs; // абсолютное esp_timer в момент старта
-  SensorStartInfo sensors[PKT_MAX_SENSORS];
+  float    odrHz;
+  uint32_t startSensorTime[PKT_MAX_SENSORS]; // SENSORTIME сразу после flushFifo()
 };
 
 struct StopPayload {
@@ -75,3 +73,18 @@ struct StopPayload {
 };
 
 #pragma pack(pop)
+
+static_assert(sizeof(PacketHeader) == 24, "PacketHeader layout changed");
+static_assert(sizeof(StartPayload) == 32, "StartPayload layout changed");
+static_assert(sizeof(StopPayload) == 12, "StopPayload layout changed");
+
+inline uint16_t pktCrc16(const uint8_t* data, size_t len) {
+  uint16_t crc = 0xFFFF;
+  while (len--) {
+    crc ^= (uint16_t)(*data++) << 8;
+    for (int i = 0; i < 8; ++i) {
+      crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
+    }
+  }
+  return crc;
+}
