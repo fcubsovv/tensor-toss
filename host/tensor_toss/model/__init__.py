@@ -1,1 +1,1 @@
-"""3D math and attitude estimation."""
+"""3D-математика и оценка ориентации."""

@@ -49,12 +49,12 @@ def describe_config(info) -> str:
 
 @dataclass(frozen=True)
 class Sample:
-    acc: tuple[float, float, float] | None   # m/s^2
-    gyro: tuple[float, float, float] | None  # rad/s
+    acc: tuple[float, float, float] | None   # м/с^2
+    gyro: tuple[float, float, float] | None  # рад/с
 
 
 class FifoParser:
-    """Parses raw BMI160 FIFO bytes (header mode) into physical samples."""
+    """Разбирает сырые байты FIFO BMI160 (режим с заголовками) в физические отсчёты."""
 
     def __init__(self, acc_lsb_per_g: float, gyr_lsb_per_dps: float):
         self._acc_scale = G0 / acc_lsb_per_g

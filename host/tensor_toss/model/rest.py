@@ -1,4 +1,4 @@
-"""Stationary-window statistics and rest detection for ZARU/calibration."""
+"""Статистика окна покоя и детектор покоя для ZARU/калибровки."""
 
 import math
 from collections import deque
@@ -7,12 +7,12 @@ from .math3d import Vec3
 from .noise import G0, REST_GYRO_MAX_RAD_S, NoiseLimits
 
 WINDOW_S = 0.5
-# A gap longer than this starts a fresh window (e.g. after a dropped link).
+# Разрыв длиннее этого начинает новое окно (например, после обрыва связи).
 MAX_GAP_S = 0.25
 
 
 class SampleWindow:
-    """Fixed-duration window with O(1) statistics and rest checks."""
+    """Окно фиксированной длительности со статистикой за O(1) и проверкой покоя."""
 
     def __init__(self, odr_hz: float, limits: NoiseLimits):
         self.maxlen = max(1, int(round(odr_hz * WINDOW_S)))
@@ -86,7 +86,7 @@ class SampleWindow:
 
     @property
     def steady(self) -> bool:
-        """True when sample spread is consistent with sensor noise."""
+        """True, когда разброс отсчётов согласуется с шумом датчика."""
         if self.count < 2:
             return False
         return (

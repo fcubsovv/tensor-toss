@@ -1,13 +1,14 @@
-"""Mahony attitude filter, linear acceleration and high-level estimator.
+"""Фильтр ориентации Махони, линейное ускорение и оценка состояния.
 
-Conventions:
-  sensor frame = BMI160 axes
-  world frame  = Z up; at rest accelerometer reads +g along +Z, gravity is -Z
-  quaternion   = (w, x, y, z), maps sensor vectors to world vectors
-  body frame   = model frame, calibrated by calibrate_body_flat()
+Соглашения:
+  система датчика = оси BMI160
+  мировая система = Z вверх; в покое акселерометр видит +g вдоль +Z,
+                    гравитация направлена вдоль -Z
+  кватернион      = (w, x, y, z), переводит векторы датчика в мировые
+  система тела    = система модели, калибруется через calibrate_body_flat()
 
-Noise thresholds and filter gains are in noise.py; stationary-window checks
-are in rest.py; calibration state and procedures are in calibration.py.
+Пороги шума и коэффициенты фильтра — в noise.py; проверка покоя —
+в rest.py; состояние и процедуры калибровки — в calibration.py.
 """
 
 from .calibration import Calibration
@@ -19,11 +20,12 @@ _WORLD_UP = Vec3(0.0, 0.0, 1.0)
 
 
 class MahonyFilter:
-    """One-step explicit complementary filter on SO(3).
+    """Одношаговый явный комплементарный фильтр на SO(3).
 
-    The accelerometer supplies the measured gravity direction when its
-    magnitude is within acc_gate of g. The corrected angular rate is
-    omega = gyro - bias + kp * e, with integral bias term -ki * e.
+    Акселерометр задаёт измеренное направление гравитации, когда модуль
+    ускорения отличается от g не более чем на acc_gate. Скорректированная
+    угловая скорость: omega = gyro - bias + kp * e, интегральный член
+    смещения: -ki * e.
     """
 
     def __init__(self, acc_gate: float, kp: float = KP, ki: float = KI):
@@ -32,7 +34,7 @@ class MahonyFilter:
         self._ki = ki
 
     def gravity_error(self, q: Quat, acc: Vec3) -> Vec3:
-        """Tilt innovation e = v_meas x v_est (zero outside the gate)."""
+        """Инновация наклона e = v_meas x v_est (ноль вне допуска по |a|-g)."""
         if abs(abs(acc) - G0) > self.acc_gate:
             return Vec3(0.0, 0.0, 0.0)
         v_meas = acc.normalized()
@@ -47,7 +49,7 @@ class MahonyFilter:
         acc: Vec3,
         dt: float,
     ) -> tuple[Quat, Vec3]:
-        """Return (q_new, gyro_bias_new) for bias-corrected acc and gyro."""
+        """Вернуть (q_new, gyro_bias_new) по скорректированным acc и gyro."""
         e = self.gravity_error(q, acc)
         bias = gyro_bias - e * (self._ki * dt)
         omega = gyro - bias + e * self._kp
@@ -55,12 +57,12 @@ class MahonyFilter:
 
 
 def linear_acceleration_world(q: Quat, acc_corrected: Vec3) -> Vec3:
-    """World-frame linear acceleration: R(q) * (a - acc_bias) - g * e_z."""
+    """Линейное ускорение в мировой системе: R(q) * (a - acc_bias) - g * e_z."""
     return q.rotate(acc_corrected) - _WORLD_UP * G0
 
 
 class AttitudeEstimator:
-    """Composition of rest window, calibration and Mahony filter."""
+    """Связка окна покоя, калибровки и фильтра Махони."""
 
     def __init__(self, odr_hz: float):
         limits = limits_for_odr(odr_hz)
@@ -90,7 +92,7 @@ class AttitudeEstimator:
         return self.calibration.q_body(self.q)
 
     def calibrate(self) -> bool:
-        """Align the quiet window mean up vector with +Z (gravity -Z)."""
+        """Совместить средний вектор верха окна покоя с +Z (гравитация -Z)."""
         if not self._window.steady:
             return False
         q = self.calibration.calibrate_gravity(
@@ -104,7 +106,7 @@ class AttitudeEstimator:
         return True
 
     def calibrate_body_flat(self) -> bool:
-        """Use the current rest pose as the body's flat-on-table reference."""
+        """Использовать текущую позу покоя как плоскую опорную позу тела."""
         if not self.calibrate():
             return False
         self.calibration.calibrate_body_flat(self.q)
@@ -129,8 +131,8 @@ class AttitudeEstimator:
         if not self.calibration.calibrated or dt is None or dt <= 0.0:
             return
 
-        # Stationary zero-rate update: at rest the gyro measures only its
-        # bias. Pull the bias smoothly towards the window mean, all axes.
+        # Стационарное обновление нулевой скорости: в покое гироскоп
+        # измеряет только смещение. Плавно тянем bias к среднему окна по всем осям.
         if self.is_resting:
             self.calibration.update_gyro_bias(self._window.mean_gyro(), dt)
 

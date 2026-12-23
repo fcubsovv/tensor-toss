@@ -1,14 +1,15 @@
-"""BMI160 noise model, Mahony gains and derived thresholds.
+"""Шумовая модель BMI160, коэффициенты Махони и производные пороги.
 
-Datasheet typical noise densities:
-  gyro   0.008 deg/s/sqrt(Hz) = 1.396e-4 rad/s/sqrt(Hz)
-  accel  180 ug/sqrt(Hz)      = 180e-6 g/sqrt(Hz)
+Типичные плотности шума из даташита:
+  гироскоп     0.008 град/с/sqrt(Гц) = 1.396e-4 рад/с/sqrt(Гц)
+  акселерометр 180 ug/sqrt(Гц)       = 180e-6 g/sqrt(Гц)
 
-Mahony explicit complementary filter on SO(3):
-  kp = gyro_noise / tilt_noise = 0.7757 1/s
-       (steady-state Kalman-Bucy gain of a 1-D tilt complementary filter)
-  ki = kp^2 / 4 = 0.1504 1/s^2
-       (critically damped gyro-bias observer: s^2 + kp*s + ki = 0)
+Явный комплементарный фильтр Махони на SO(3):
+  kp = gyro_noise / tilt_noise = 0.7757 1/с
+       (стационарный коэффициент Калмана-Бьюси одномерного фильтра наклона)
+  ki = kp^2 / 4 = 0.1504 1/с^2
+       (критически демпфированный наблюдатель смещения гироскопа:
+        s^2 + kp*s + ki = 0)
 """
 
 import math
@@ -22,24 +23,24 @@ _GYRO_NOISE_RAD_S = math.radians(0.008)
 KP = _GYRO_NOISE_RAD_S / _ACC_NOISE_G
 KI = KP * KP / 4.0
 
-# The accelerometer is trusted as a gravity direction only within this many
-# standard deviations of |a| = g; sigma follows from the datasheet noise
-# density and the Nyquist bandwidth (ODR / 2). Real sensors also have a
-# zero-g offset that single-pose calibration cannot fully remove, so the
-# gate never becomes tighter than 10% of g.
+# Акселерометру доверяем как направлению гравитации только в пределах
+# стольких стандартных отклонений |a| = g; sigma следует из плотности шума
+# даташита и полосы Найквиста (ODR / 2). У реальных датчиков есть ещё
+# смещение нуля, которое одноточечная калибровка не убирает полностью,
+# поэтому допуск никогда не становится уже 10% от g.
 _GATE_SIGMAS = 3.0
 _ACC_GATE_FRACTION = 0.10
 
-# Rest statistics use 5 sigma of the same sensor noise model.
+# Статистика покоя использует 5 sigma той же шумовой модели датчика.
 _REST_STD_SIGMAS = 5.0
-# At rest the mean angular rate must stay within this distance of the current
-# bias estimate. Slower rotations are indistinguishable from bias drift.
+# В покое средняя угловая скорость должна быть в этих пределах от текущей
+# оценки смещения. Более медленные вращения неотличимы от дрейфа смещения.
 REST_GYRO_MAX_RAD_S = math.radians(0.5)
 
 
 @dataclass(frozen=True)
 class NoiseLimits:
-    """Noise-derived thresholds for one sampling rate."""
+    """Пороги, полученные из шума для одной частоты дискретизации."""
 
     acc_gate: float
     rest_acc_std: float
@@ -47,7 +48,7 @@ class NoiseLimits:
 
 
 def limits_for_odr(odr_hz: float) -> NoiseLimits:
-    """Derive gate and rest thresholds from ODR and datasheet noise."""
+    """Получить допуск по гравитации и пороги покоя из ODR и шума даташита."""
     bandwidth = math.sqrt(odr_hz / 2.0)
     sigma_acc = _ACC_NOISE_G * G0 * bandwidth
     sigma_gyro = _GYRO_NOISE_RAD_S * bandwidth

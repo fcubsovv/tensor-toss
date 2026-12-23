@@ -1,4 +1,4 @@
-"""Bias, gravity-reference and body-frame calibration."""
+"""Калибровка смещений, опорного направления гравитации и системы тела."""
 
 import math
 from dataclasses import dataclass
@@ -7,20 +7,20 @@ from .math3d import Quat, Vec3
 from .noise import G0
 
 _WORLD_UP = Vec3(0.0, 0.0, 1.0)
-# Reject obviously broken accelerometer readings during calibration.
+# Отбрасываем явно некорректные показания акселерометра при калибровке.
 _ACC_MIN_G = 0.5
 _ACC_MAX_G = 1.5
-# First-order time constant of the stationary gyro-bias update.
+# Постоянная времени первого порядка обновления смещения гироскопа в покое.
 _BIAS_TAU_S = 1.0
 
 
 @dataclass
 class Calibration:
-    """Mutable calibration state for one sensor.
+    """Изменяемое состояние калибровки одного датчика.
 
-    gyro_bias   zero-rate offset, tracked by ZARU and Mahony integral term
-    acc_bias    accelerometer offset along the calibrated gravity direction
-    body_offset q_body = q * body_offset, maps sensor attitude to body pose
+    gyro_bias   смещение нулевой угловой скорости (ZARU и интегральный член Махони)
+    acc_bias    смещение акселерометра вдоль откалиброванного направления гравитации
+    body_offset q_body = q * body_offset, переводит ориентацию датчика в позу тела
     """
 
     gyro_bias: Vec3 = Vec3(0.0, 0.0, 0.0)
@@ -30,11 +30,11 @@ class Calibration:
     body_calibrated: bool = False
 
     def calibrate_gravity(self, mean_acc: Vec3, mean_gyro: Vec3) -> Quat | None:
-        """Set biases and initial attitude from a quiet window mean.
+        """Задать смещения и начальную ориентацию по среднему окна покоя.
 
-        The mean accelerometer vector defines up (+Z world) and its offset
-        from g becomes acc_bias; the mean gyro rate becomes gyro_bias.
-        Returns initial orientation q, or None if |acc| is implausible.
+        Средний вектор акселерометра задаёт верх (+Z мира), его отклонение от g
+        становится acc_bias; средняя угловая скорость — gyro_bias.
+        Возвращает начальный кватернион q или None, если |acc| неправдоподобно.
         """
         n = abs(mean_acc)
         if not (_ACC_MIN_G * G0 <= n <= _ACC_MAX_G * G0):
@@ -49,15 +49,15 @@ class Calibration:
         return q
 
     def calibrate_body_flat(self, q: Quat) -> None:
-        """Use orientation q as the body's flat-on-table reference pose."""
+        """Использовать ориентацию q как плоскую опорную позу тела."""
         self.body_offset = q.conjugate()
         self.body_calibrated = True
 
     def q_body(self, q: Quat) -> Quat:
-        """Orientation of the body model relative to its flat reference."""
+        """Ориентация модели тела относительно плоской опорной позы."""
         return q * self.body_offset
 
     def update_gyro_bias(self, gyro_mean: Vec3, dt: float) -> None:
-        """Exponential ZARU update of gyro_bias towards the stationary mean."""
+        """Экспоненциальное ZARU-обновление gyro_bias к среднему в покое."""
         alpha = 1.0 - math.exp(-dt / _BIAS_TAU_S)
         self.gyro_bias = self.gyro_bias + (gyro_mean - self.gyro_bias) * alpha

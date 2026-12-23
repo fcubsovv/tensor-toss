@@ -1,11 +1,11 @@
-"""Minimal 3D vector and quaternion algebra with operator overloads."""
+"""Минимальная алгебра 3D-векторов и кватернионов с перегрузкой операторов."""
 
 import math
 from typing import NamedTuple
 
 
 class Vec3(NamedTuple):
-    """Immutable 3D vector with tuple-compatible unpacking and indexing."""
+    """Неизменяемый 3D-вектор с распаковкой и индексацией как у кортежа."""
 
     x: float
     y: float
@@ -50,7 +50,7 @@ class Vec3(NamedTuple):
 
 
 class Quat(NamedTuple):
-    """Immutable quaternion (w, x, y, z) with Hamilton product."""
+    """Неизменяемый кватернион (w, x, y, z) с произведением Гамильтона."""
 
     w: float
     x: float
@@ -73,7 +73,7 @@ class Quat(NamedTuple):
 
     @classmethod
     def from_two_vectors(cls, a: Vec3, b: Vec3) -> "Quat":
-        """Shortest-arc rotation mapping unit vector a to unit vector b."""
+        """Кратчайший поворот, переводящий единичный вектор a в единичный b."""
         a = a.normalized()
         b = b.normalized()
         d = max(-1.0, min(1.0, a.dot(b)))
@@ -115,7 +115,7 @@ class Quat(NamedTuple):
         return Quat(self.w / n, self.x / n, self.y / n, self.z / n)
 
     def rotate(self, v: Vec3) -> Vec3:
-        """Rotate vector v by quaternion q (body -> world for orientation)."""
+        """Повернуть вектор v кватернионом q (тело -> мир для ориентации)."""
         w, x, y, z = self
         vx, vy, vz = v
         tx = 2.0 * (y * vz - z * vy)
@@ -128,13 +128,13 @@ class Quat(NamedTuple):
         )
 
     def integrate(self, omega: Vec3, dt: float) -> "Quat":
-        """Advance orientation by constant body-frame angular velocity omega.
+        """Продвинуть ориентацию при постоянной угловой скорости omega в теле.
 
-        Kinematics: q_dot = 1/2 * q ⊗ [0, omega], so over a step dt:
+        Кинематика: q_dot = 1/2 * q ⊗ [0, omega], поэтому за шаг dt:
             q(t + dt) = q ⊗ [cos(|omega| dt / 2),
                              sin(|omega| dt / 2) * omega / |omega|].
-        This is the exact constant-rate update on SO(3); normalization removes
-        accumulated round-off.
+        Это точное обновление при постоянной скорости на SO(3); нормализация
+        убирает накопленную ошибку округления.
         """
         wn = abs(omega)
         if wn < 1e-12 or dt == 0.0:
@@ -143,7 +143,7 @@ class Quat(NamedTuple):
         return (self * dq).normalized()
 
     def to_euler_deg(self) -> Vec3:
-        """ZYX Euler angles (roll, pitch, yaw) in degrees."""
+        """Углы Эйлера ZYX (roll, pitch, yaw) в градусах."""
         w, x, y, z = self
         sin_pitch = max(-1.0, min(1.0, 2.0 * (w * y - x * z)))
         roll = math.atan2(2.0 * (w * x + y * z), 1.0 - 2.0 * (x * x + y * y))

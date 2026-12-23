@@ -1,7 +1,7 @@
-"""3D visualization widget (Tkinter canvas).
+"""Виджет 3D-визуализации (Tkinter canvas).
 
-Rendering only: draws board orientation, axes, gravity direction and the
-linear acceleration vector. No serial or filtering logic lives here.
+Только отрисовка: ориентация платы, оси, направление гравитации и вектор
+линейного ускорения. Логики serial или фильтрации здесь нет.
 """
 
 import math
@@ -25,7 +25,7 @@ _FACES = (
     ((1, 2, 6, 5), "#45c4b0"),  # +x
 )
 
-# Visual-only scene constants (metres / metres per m/s^2).
+# Константы сцены только для визуализации (метры / метры на м/с^2).
 _ACCEL_SCALE = 0.01
 _BASE_RADIUS = 0.18
 _FLOOR_Z = -0.06
@@ -98,7 +98,7 @@ class Viewer3D(tk.Canvas):
                 arrow=tk.LAST, arrowshape=(8, 10, 4), dash=dash,
             )
 
-        # Floor grid below the board.
+        # Сетка пола под платой.
         extent = radius * 0.85
         for i in range(-2, 3):
             t = extent * i / 2.0
@@ -112,7 +112,7 @@ class Viewer3D(tk.Canvas):
 
         origin = project(Vec3(0.0, 0.0, 0.0))
 
-        # Fixed world axes.
+        # Неподвижные мировые оси.
         axis_len = radius * 0.35
         for vec, color, label in (
             (Vec3(axis_len, 0.0, 0.0), "#6b4a4a", "X"),
@@ -125,14 +125,14 @@ class Viewer3D(tk.Canvas):
             self.create_text(p[0], p[1], text=label, fill=color,
                              font=("Helvetica", 8))
 
-        # Gravity points down (-Z).
+        # Гравитация направлена вниз (-Z).
         g_len = radius * 0.45
         g_tip = project(Vec3(0.0, 0.0, -g_len))
         arrow(origin, g_tip, "#8b98a5", width=1, dash=(4, 4))
         self.create_text(g_tip[0], g_tip[1] + 8, text="g", fill="#8b98a5",
                          font=("Helvetica", 9))
 
-        # Board faces, painter-sorted back to front.
+        # Грани платы, painter-сортировка от дальних к ближним.
         world_verts = [q.rotate(v) for v in _VERTS]
         projected = [project(v) for v in world_verts]
         faces = sorted(
@@ -148,7 +148,7 @@ class Viewer3D(tk.Canvas):
                 coords.extend((projected[i][0], projected[i][1]))
             self.create_polygon(*coords, fill=color, outline="#0b1014")
 
-        # Board body axes.
+        # Оси тела платы.
         for vec, color, label in (
             (Vec3(0.075, 0.0, 0.0), "#ff4d4d", "x"),
             (Vec3(0.0, 0.075, 0.0), "#4dff88", "y"),
@@ -160,7 +160,7 @@ class Viewer3D(tk.Canvas):
             self.create_text(p[0], p[1], text=label, fill=color,
                              font=("Helvetica", 8, "bold"))
 
-        # Linear acceleration vector in the world frame.
+        # Вектор линейного ускорения в мировой системе.
         if acc_len > 1e-9:
             a_vec = linear_acc * _ACCEL_SCALE
             a_tip = project(a_vec)

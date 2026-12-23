@@ -1,13 +1,13 @@
-"""Time-weighted mean over one display frame."""
+"""Взвешенное по времени среднее за один кадр отображения."""
 
 from ..model.math3d import Vec3
 
 
 class FrameAverage:
-    """Time-weighted mean over samples since the previous take().
+    """Взвешенное по времени среднее отсчётов с момента предыдущего take().
 
-    The integration window is the actual time between display frames, so no
-    fixed frame rate is assumed.
+    Окно интегрирования — фактическое время между кадрами отображения,
+    поэтому фиксированная частота кадров не предполагается.
     """
 
     def __init__(self):
