@@ -21,6 +21,12 @@ from .core.tensor import (
 )
 from .experiment.campaign import Campaign, PendulumRecord
 from .experiment.report import build_report, format_markdown, jsonable
+from .experiment.windows import (
+    DetectConfig,
+    DetectedFlights,
+    DetectedWindow,
+    detect_flights,
+)
 from .experiment.segment import (
     FlightSegmentConfig,
     OscillationSegmentConfig,
@@ -31,6 +37,22 @@ from .experiment.segment import (
 )
 from .identification.fit import FlightFit, fit_flights
 from .identification.inertia import shape_system
+from .identification.motion import (
+    MotionModel,
+    Trajectory,
+    apply_acc_calibration,
+    body_kinematics,
+    prepare_motion,
+    trajectory_window,
+)
+from .identification.tracking import (
+    InertiaTrack,
+    ShapeScan,
+    box_sides_from_ratios,
+    scan_shape_quality,
+    track_flight_inertia,
+    track_inertia_shape,
+)
 from .io.csv import flight_from_channels, load_host_csv, write_host_csv
 from .scaling.inertia import (
     ScaleResult,
@@ -53,10 +75,15 @@ __all__ = [
     "AxisMoment",
     "Body",
     "Campaign",
+    "DetectConfig",
+    "DetectedFlights",
+    "DetectedWindow",
     "Flight",
     "FlightFit",
     "FlightSegmentConfig",
     "INERTIA_BASIS",
+    "InertiaTrack",
+    "MotionModel",
     "Oscillation",
     "OscillationSegmentConfig",
     "PendulumAxis",
@@ -66,8 +93,14 @@ __all__ = [
     "Segment",
     "SegmentSearch",
     "SensorArray",
+    "ShapeScan",
+    "Trajectory",
+    "apply_acc_calibration",
     "axis_from_gyro",
+    "body_kinematics",
+    "box_sides_from_ratios",
     "build_report",
+    "detect_flights",
     "equivalent_box",
     "equivalent_ellipsoid",
     "fit_flights",
@@ -80,16 +113,21 @@ __all__ = [
     "orientations",
     "pendulum_scale",
     "physical_pendulum",
+    "prepare_motion",
     "principal",
     "radii_of_gyration",
     "rotate",
     "scale_inertia",
+    "scan_shape_quality",
     "search_flight",
     "search_oscillation",
     "shape_system",
     "shift",
     "simulate_flight",
     "to_components",
+    "track_flight_inertia",
+    "track_inertia_shape",
+    "trajectory_window",
     "write_host_csv",
     "torsion_constant",
     "torsion_moment",
