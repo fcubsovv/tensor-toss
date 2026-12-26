@@ -10,6 +10,7 @@ MAGIC_BYTES = struct.pack("<H", MAGIC)
 PKT_START = 1
 PKT_DATA = 2
 PKT_STOP = 3
+PKT_FILE_DUMP = 4
 SENSOR_NONE = 0xFF
 
 FLAG_FIFO_NEAR_FULL = 1 << 0
@@ -17,6 +18,7 @@ FLAG_FIFO_NEAR_FULL = 1 << 0
 MAX_SENSORS = 3
 MAX_PAYLOAD = 1024
 CRC_SIZE = 2
+DUMP_MAX_CHUNK = 960
 
 HEADER_FMT = "<HBBIIIIHH"   # magic, type, sensor, seq, t0, t1, sensor_time, len, flags
 START_FMT = "<8Bfff3I"      # 8 config bytes, 3 floats, 3 start sensor times

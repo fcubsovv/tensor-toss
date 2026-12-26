@@ -11,6 +11,8 @@
 в rest.py; состояние и процедуры калибровки — в calibration.py.
 """
 
+import math
+
 from .calibration import Calibration
 from .math3d import Quat, Vec3
 from .noise import G0, KI, KP, limits_for_odr
@@ -50,6 +52,11 @@ class MahonyFilter:
         dt: float,
     ) -> tuple[Quat, Vec3]:
         """Вернуть (q_new, gyro_bias_new) по скорректированным acc и gyro."""
+        if not math.isfinite(dt) or dt <= 0.0:
+            return q, gyro_bias
+        # Защита от больших разрывов времени: один шаг не должен
+        # домножать малую угловую скорость на десятки секунд.
+        dt = min(dt, MAX_GAP_S)
         e = self.gravity_error(q, acc)
         bias = gyro_bias - e * (self._ki * dt)
         omega = gyro - bias + e * self._kp
@@ -122,13 +129,23 @@ class AttitudeEstimator:
 
         dt = None
         if self._prev_t_us is not None:
-            dt = (t_us - self._prev_t_us) * 1e-6
-            if dt > MAX_GAP_S:
+            dt = (float(t_us) - self._prev_t_us) * 1e-6
+            if not math.isfinite(dt):
+                return
+            if dt > MAX_GAP_S or dt < -MAX_GAP_S:
+                # Разрыв/скачок времени: начинаем окно покоя заново и не
+                # интегрируем через пропуск. Иначе один выброс t_us
+                # раскручивает кватернион или навсегда замораживает модель.
                 self._window.clear()
-        self._prev_t_us = t_us
+                self._prev_t_us = float(t_us)
+                return
+            if dt <= 0.0:
+                # Опоздавший/повторный отсчёт: не двигаем опорное время.
+                return
+        self._prev_t_us = float(t_us)
         self._window.add(acc, gyro)
 
-        if not self.calibration.calibrated or dt is None or dt <= 0.0:
+        if not self.calibration.calibrated or dt is None:
             return
 
         # Стационарное обновление нулевой скорости: в покое гироскоп

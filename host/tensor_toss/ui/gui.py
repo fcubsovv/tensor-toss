@@ -4,10 +4,13 @@ import queue
 import sys
 import threading
 import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog
 
 from ..config import DEFAULT_BODY_ID, DEFAULT_REPORTS_DIR
 from ..device import bmi160, protocol
 from ..experiment import Experiment, ExperimentConfig
+from ..experiment.importer import import_recording
 from ..model.attitude import AttitudeEstimator
 from ..model.math3d import Quat, Vec3
 from .frame_average import FrameAverage
@@ -95,6 +98,7 @@ class App:
             ("Throw", self._start_throw),
             ("Pendulum", self._start_pendulum),
             ("Reset campaign", self._reset_campaign),
+            ("Import .bin", self._import_recording),
         ):
             tk.Button(exp, text=text, command=command, **_BUTTON).pack(
                 side=tk.LEFT, padx=(0, 6)
@@ -150,6 +154,19 @@ class App:
     def _refresh_exp_status(self):
         if self.experiment is not None:
             self.exp_status_var.set(self.experiment.status)
+            self._sync_sensor_choices()
+
+    def _sync_sensor_choices(self):
+        active = set(self.experiment.sensor_ids) if self.experiment else set()
+        for i, rb in enumerate(self.radio_buttons):
+            rb.configure(state=tk.NORMAL if i in active else tk.DISABLED)
+        if not active:
+            self.sensor_ids = ()
+            return
+        self.sensor_ids = tuple(sid for sid in self.sensor_ids if sid in active)
+        if self.sensor not in active:
+            self.sensor = min(active)
+            self.sensor_var.set(self.sensor)
 
     def _calibrate_static(self):
         if self.experiment is None:
@@ -184,6 +201,29 @@ class App:
             return
         self.experiment.reset_campaign()
         self._refresh_exp_status()
+
+    def _import_recording(self):
+        """Import a downloaded .bin into reports using the same pipeline."""
+        path = filedialog.askopenfilename(
+            title="Import tensor-toss recording",
+            filetypes=[("tensor-toss recording", "*.bin"), ("All files", "*")],
+        )
+        if not path:
+            return
+        try:
+            result = import_recording(
+                path,
+                reports_dir=getattr(self.args, "reports_dir", DEFAULT_REPORTS_DIR),
+                body_id=getattr(self.args, "body_id", DEFAULT_BODY_ID),
+                source_kind="file",
+            )
+        except (OSError, ValueError) as exc:
+            self.status_var.set(f"import failed: {exc}")
+            return
+        self.status_var.set(
+            f"imported {Path(path).name}: {result.samples} samples, "
+            f"{result.duration_s:.2f}s -> {result.session_dir}"
+        )
 
     def _close_experiment(self):
         if self.experiment is not None:
@@ -296,7 +336,11 @@ class App:
             self.status_var.set("stream ended")
             self._close_experiment()
 
-        if self.sensor in self.estimators:
+        active = (
+            set(self.experiment.sensor_ids)
+            if self.experiment is not None else set(self.sensor_ids)
+        )
+        if self.sensor in self.estimators and self.sensor in active:
             for sid, accum in self.acc_accum.items():
                 avg = accum.take()
                 if avg is not None:
