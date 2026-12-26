@@ -200,6 +200,38 @@ def _relative_mounts(
     return mounts
 
 
+def body_report_payload(
+    body,
+    sensor_ids: tuple[int, ...],
+) -> dict[str, Any]:
+    """Общий JSON-блок восстановленного тела для отчётов/просмотрщика."""
+    principal = body.principal()
+    rotations = body.sensors.rotations
+    positions = body.sensors.positions
+    cm = np.asarray(body.cm, float)
+    cm_from_sensors = [
+        rotations[row] @ (cm - positions[row])
+        for row in range(len(sensor_ids))
+    ]
+    return jsonable({
+        "inertia_trace1": body.inertia,
+        "principal_moments_trace1": principal.moments,
+        "principal_moments_ratio_to_max": (
+            principal.moments / max(float(principal.moments[-1]), 1e-30)
+        ),
+        "principal_axes_in_B": principal.axes,
+        "cm_m": cm,
+        "cm_distance_m": float(np.linalg.norm(cm)),
+        "sensor_ids": [int(sid) for sid in sensor_ids],
+        "sensor_positions_m": positions,
+        "sensor_rotations_C": rotations,
+        "cm_from_sensors_local_m": cm_from_sensors,
+        "relative_mounts": _relative_mounts(
+            sensor_ids, positions, rotations,
+        ),
+    })
+
+
 def build_window_report(
     csv_path: str | Path,
     config_path: str | Path,
@@ -234,10 +266,7 @@ def build_window_report(
         acc_bias=acc_bias,
     )
     body = fit.body
-    principal = body.principal()
     components = to_components(body.inertia)
-    rotations = body.sensors.rotations
-    positions = body.sensors.positions
 
     windows = []
     replay_windows = []
@@ -268,11 +297,6 @@ def build_window_report(
         })
         replay_windows.append(_replay_window(window_flight, gyro_bias))
 
-    cm = np.asarray(body.cm, float)
-    cm_from_sensors = [
-        rotations[row] @ (cm - positions[row])
-        for row in range(len(sensor_ids))
-    ]
     dt = float(np.median(np.diff(flight.t)))
     report: dict[str, Any] = {
         "schema": SCHEMA,
@@ -311,23 +335,7 @@ def build_window_report(
             "included_labels": [
                 config.windows[index].label for index in included
             ],
-            "body": {
-                "inertia_trace1": body.inertia,
-                "principal_moments_trace1": principal.moments,
-                "principal_moments_ratio_to_max": (
-                    principal.moments / principal.moments[-1]
-                ),
-                "principal_axes_in_B": principal.axes,
-                "cm_m": cm,
-                "cm_distance_m": float(np.linalg.norm(cm)),
-                "sensor_ids": [int(sid) for sid in sensor_ids],
-                "sensor_positions_m": positions,
-                "sensor_rotations_C": rotations,
-                "cm_from_sensors_local_m": cm_from_sensors,
-                "relative_mounts": _relative_mounts(
-                    sensor_ids, positions, rotations,
-                ),
-            },
+            "body": body_report_payload(body, sensor_ids),
             "diagnostics": fit.diagnostics,
         },
         "windows": windows,

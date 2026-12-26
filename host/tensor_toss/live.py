@@ -76,7 +76,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--windows-config", metavar="JSON",
                    help="window/rest configuration for --analyze-windows")
     p.add_argument("--out-dir", metavar="DIR",
-                   help="output directory for --analyze-windows")
+                   help="output directory for --analyze-windows/--replay")
+    p.add_argument("--replay", metavar="CSV",
+                   help="auto-detect flights in CSV and build JSON/MD/HTML replay")
+    p.add_argument("--passport", metavar="JSON",
+                   help="optional body passport for --replay (acc calibration, geometry)")
     return p
 
 
@@ -394,6 +398,27 @@ def _run_analyze_windows(args) -> int:
     return 0
 
 
+def _run_replay(args) -> int:
+    from .experiment.replay_report import write_replay_report
+
+    try:
+        report, paths = write_replay_report(
+            args.replay, args.out_dir, passport_path=args.passport,
+        )
+    except (OSError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    diag = report["fit"]["diagnostics"]
+    print(
+        f"# replay windows={len(report['windows'])} "
+        f"included={len(report['fit']['included_labels'])} "
+        f"shape_residual={100 * diag['shape_residual']:.2f}%"
+    )
+    for name, path in paths.items():
+        print(f"# {name}: {path}")
+    return 0
+
+
 def _validate_args(args) -> str | None:
     if args.refresh <= 0:
         return "--refresh must be positive"
@@ -407,10 +432,16 @@ def _validate_args(args) -> str | None:
         return f"--flash-record must be 1..{MAX_FLASH_RECORD_S}"
     if args.raw_out and not args.flash_get:
         return "--raw-out requires --flash-get"
-    if (args.windows_config or args.out_dir) and not args.analyze_windows:
-        return "--windows-config/--out-dir require --analyze-windows"
+    if args.passport and not args.replay:
+        return "--passport requires --replay"
+    if args.windows_config and not args.analyze_windows:
+        return "--windows-config requires --analyze-windows"
+    if args.out_dir and not (args.analyze_windows or args.replay):
+        return "--out-dir requires --analyze-windows or --replay"
     if args.analyze_windows and not (args.windows_config and args.out_dir):
         return "--analyze-windows requires --windows-config and --out-dir"
+    if args.replay and not args.out_dir:
+        return "--replay requires --out-dir"
     modes = [
         name for enabled, name in (
             (args.gui, "--gui"),
@@ -421,6 +452,7 @@ def _validate_args(args) -> str | None:
             (args.flash_remove is not None, "--flash-remove"),
             (args.import_file, "--import"),
             (args.analyze_windows, "--analyze-windows"),
+            (args.replay, "--replay"),
         ) if enabled
     ]
     if len(modes) > 1:
@@ -436,6 +468,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.analyze_windows:
         return _run_analyze_windows(args)
+    if args.replay:
+        return _run_replay(args)
     if args.flash_list:
         return _run_flash_list(args)
     if args.flash_get:

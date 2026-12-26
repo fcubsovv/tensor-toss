@@ -401,24 +401,16 @@
         <div class="hud-row">
           <span id="hud-window-time">t = 0.000 с</span>
           <span id="hud-omega">|ω| = 0.00 рад/с</span>
+          <span id="hud-box"></span>
           <span class="badge ok" id="hud-badge">в фите</span>
         </div>
       </div>
       <div class="hint">ЛКМ — вращать камеру<br>колесо — масштаб<br>Пробел — пуск/пауза · ←/→ — окна</div>
-      <div class="legend">
-        <span><i class="sw" style="color:#2a9d8f"></i>S0 / оси B</span>
-        <span><i class="sw" style="color:#ee8a4e"></i>S1</span>
-        <span><i class="sw" style="color:#ff7373"></i>I₁</span>
-        <span><i class="sw" style="color:#ffd166"></i>I₂</span>
-        <span><i class="sw" style="color:#66d98a"></i>I₃</span>
-        <span><i class="sw" style="color:#ff9f1c"></i>ω</span>
-        <span><i class="sw" style="color:#4cc9f0"></i>L</span>
-        <span><i class="sw" style="color:#7c94ff"></i>эллипсоид инерции</span>
-      </div>
+      <div class="legend" id="legend"></div>
     </div>
     <div class="timeline-wrap">
       <div class="tl-head">
-        <span>Вся запись · окна свободного полёта</span>
+        <span id="timeline-title">Вся запись · окна свободного полёта</span>
         <span class="tl-legend">
           <span><i style="background:#2a9d8f"></i>в фите</span>
           <span><i style="background:#b45c50"></i>исключено</span>
@@ -468,6 +460,8 @@
   const DATA = JSON.parse(document.getElementById('throw-data').textContent);
   const report = DATA.report;
   const replay = DATA.replay.windows;
+  const AUTO = DATA.replay.mode === 'auto';
+  const BOX_SCALE = Number(DATA.replay.box_scale_m) || 0.12;
   const windows = report.windows;
   const body = report.fit.body;
   const diag = report.fit.diagnostics;
@@ -489,6 +483,24 @@
     norm: (a) => Math.hypot(a[0], a[1], a[2]),
     unit: (a) => { const n = Math.hypot(a[0], a[1], a[2]); return n > 1e-12 ? [a[0] / n, a[1] / n, a[2] / n] : [0, 0, 0]; },
   };
+
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const lerp3 = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+  function slerp(a, b, t) {
+    let d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    let bb = b;
+    if (d < 0) { d = -d; bb = [-b[0], -b[1], -b[2], -b[3]]; }
+    if (d > 0.9995) {
+      const r = [lerp(a[0], bb[0], t), lerp(a[1], bb[1], t), lerp(a[2], bb[2], t), lerp(a[3], bb[3], t)];
+      const n = Math.hypot(r[0], r[1], r[2], r[3]) || 1;
+      return r.map((x) => x / n);
+    }
+    const th = Math.acos(clamp(d, -1, 1));
+    const s = Math.sin(th);
+    const wa = Math.sin((1 - t) * th) / s, wb = Math.sin(t * th) / s;
+    return [a[0] * wa + bb[0] * wb, a[1] * wa + bb[1] * wb,
+      a[2] * wa + bb[2] * wb, a[3] * wa + bb[3] * wb];
+  }
 
   // Rotate a vector by quaternion (w, x, y, z): body orientation -> world.
   function qrot(q, v) {
@@ -525,7 +537,10 @@
     loop: true,
     phase: 0,
     cam: { ...CAM_DEFAULT },
-    show: {
+    show: AUTO ? {
+      path: true, box: true, sensors: true, vectors: true, world: true,
+      labels: true,
+    } : {
       ellipsoid: true, principal: true, sensors: true, sensorAxes: true,
       vectors: true, world: true, labels: true,
     },
@@ -559,6 +574,10 @@
     { idx: [1, 2, 6, 5], n: [1, 0, 0] },
   ];
   const LIGHT = vec.unit([0.45, 0.25, 0.86]);
+  let view = {
+    center: [0, 0, 0], radius: SCENE_RADIUS, floorZ: FLOOR_Z,
+    gridExtent: GRID_EXTENT, axisOrigin: [0, 0, 0],
+  };
 
   const canvas = $('view');
   const ctx = canvas.getContext('2d');
@@ -588,8 +607,20 @@
       const mid = (lo + hi) >> 1;
       if (ts[mid] <= p) lo = mid; else hi = mid;
     }
-    const k = (hi < ts.length && Math.abs(ts[hi] - p) < Math.abs(ts[lo] - p)) ? hi : lo;
-    return { q: rw.q[k], omega: rw.omega[k] };
+    if (!AUTO) {
+      const k = (hi < ts.length && Math.abs(ts[hi] - p) < Math.abs(ts[lo] - p)) ? hi : lo;
+      return { q: rw.q[k], omega: rw.omega[k] };
+    }
+    const u = hi > lo ? clamp((p - ts[lo]) / Math.max(1e-12, ts[hi] - ts[lo]), 0, 1) : 0;
+    return {
+      q: slerp(rw.q[lo], rw.q[hi], u),
+      omega: lerp3(rw.omega[lo], rw.omega[hi], u),
+      position: lerp3(rw.position[lo], rw.position[hi], u),
+      box_q: slerp(rw.box_q[lo], rw.box_q[hi], u),
+      box_sides: lerp3(rw.box_sides[lo], rw.box_sides[hi], u),
+      ratios: lerp3(rw.ratios[lo], rw.ratios[hi], u),
+      idx: lo + u * (hi - lo),
+    };
   }
 
   function classifyResidual(r) {
@@ -616,12 +647,28 @@
       `<span class="chip"><b>${fmt(s.duration_s, 2)}</b> с · <b>${fmt(s.sample_rate_hz, 0)}</b> Гц</span>`,
       `<span class="chip">в фите <b>${report.fit.included_labels.length}</b> / ${windows.length} окон</span>`,
     ];
+    if (AUTO) {
+      const cal = report.processing.acc_calibration || {};
+      chips.push(`<span class="chip">acc <b>${cal.applied ? 'паспорт' : 'сырой'}</b></span>`);
+      if (!report.fit.shape_valid) {
+        chips.push('<span class="chip" style="color:var(--warn)">форма <b>вне допустимой области</b></span>');
+      }
+    }
     $('meta-chips').innerHTML = chips.join('');
-    $('window-note').textContent = 'B — оси и начало S0. Кликните окно или блок на шкале времени.';
+    $('window-note').textContent = AUTO
+      ? 'Автопоиск окон полёта. Бокс — скользящая форма I(t); траектория привязана к гравитации в точке старта.'
+      : 'B — оси и начало S0. Кликните окно или блок на шкале времени.';
   }
 
   function buildToggles() {
-    const items = [
+    const items = AUTO ? [
+      ['path', 'Траектория'],
+      ['box', 'Пропорциональный бокс'],
+      ['sensors', 'Корпуса датчиков'],
+      ['vectors', 'Вектор ω'],
+      ['world', 'Сетка и оси мира'],
+      ['labels', 'Подписи'],
+    ] : [
       ['ellipsoid', 'Эллипсоид инерции'],
       ['principal', 'Главные оси I₁ I₂ I₃'],
       ['sensors', 'Корпуса датчиков'],
@@ -636,6 +683,29 @@
     $('toggles').querySelectorAll('input').forEach((el) => {
       el.addEventListener('change', () => { state.show[el.dataset.toggle] = el.checked; });
     });
+  }
+
+  function buildLegend() {
+    const sw = (color, text, dash = false) =>
+      `<span><i class="sw" style="color:${color}${dash ? ';background:none;border-top:2px dashed currentColor;height:0' : ''}"></i>${text}</span>`;
+    if (AUTO) {
+      $('legend').innerHTML = [
+        sw('#ff9f1c', 'траектория'),
+        sw('#2a9d8f', 'пропорциональный бокс'),
+        sw('#2a9d8f', 'S0 / B'),
+        sw('#ee8a4e', 'S1'),
+        sw('#ff9f1c', 'ω'),
+        sw('#4cc9f0', 'L'),
+      ].join('');
+    } else {
+      $('legend').innerHTML = [
+        sw('#2a9d8f', 'S0 / оси B'), sw('#ee8a4e', 'S1'),
+        sw('#ff7373', 'I₁'), sw('#ffd166', 'I₂'), sw('#66d98a', 'I₃'),
+        sw('#ff9f1c', 'ω'), sw('#4cc9f0', 'L'),
+        sw('#7c94ff', 'эллипсоид инерции'),
+      ].join('');
+    }
+    if (AUTO) $('timeline-title').textContent = 'Вся запись · автоматически найденные окна полёта';
   }
 
   function buildTimeline() {
@@ -727,8 +797,37 @@
     for (const [k, v] of rows) {
       lines.push(`<div class="model-line"><span>${k}</span><b>${v}</b></div>`);
     }
-    lines.push('<div class="model-note">Абсолютный масштаб в кг·м² не определён: свободный полёт даёт только I/tr I. Эллипсоид и оси привязаны к ЦМ; эллипсоид показан в условном масштабе.</div>');
+    const summaryNote = AUTO
+      ? (report.fit.shape_valid
+        ? 'Пропорциональный бокс строится из скользящей формы I(t)/tr I; его объём постоянен, меняются только отношения сторон. Абсолютный масштаб не определён.'
+        : 'Общая форма вне допустимой области (моменты/треугольное неравенство): бокс показан по регуляризованной нейтральной форме; трактуйте анимацию как иллюстративную.')
+      : 'Абсолютный масштаб в кг·м² не определён: свободный полёт даёт только I/tr I. Эллипсоид и оси привязаны к ЦМ; эллипсоид показан в условном масштабе.';
+    lines.push(`<div class="model-note">${summaryNote}</div>`);
     $('summary-body').innerHTML = lines.join('');
+  }
+
+  function updateView() {
+    if (!AUTO) {
+      view = {
+        center: [0, 0, 0], radius: SCENE_RADIUS, floorZ: FLOOR_Z,
+        gridExtent: GRID_EXTENT, axisOrigin: [0, 0, 0],
+      };
+      return;
+    }
+    const pos = currentReplay().position;
+    const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+    for (const p of pos) {
+      for (let j = 0; j < 3; j++) { mn[j] = Math.min(mn[j], p[j]); mx[j] = Math.max(mx[j], p[j]); }
+    }
+    const center = mn.map((x, j) => 0.5 * (x + mx[j]));
+    const diag = vec.norm(vec.sub(mx, mn));
+    const radius = Math.max(0.20, 0.58 * diag + 0.65 * BOX_SCALE);
+    const floorZ = mn[2] - Math.max(0.04, 0.24 * radius);
+    const gridExtent = Math.max(0.25, 1.05 * radius);
+    view = {
+      center, radius, floorZ, gridExtent,
+      axisOrigin: [center[0], center[1], floorZ],
+    };
   }
 
   function selectWindow(index, autoplay) {
@@ -738,9 +837,14 @@
     $('scrub').value = 0;
     document.querySelectorAll('.win-item').forEach((el, i) => el.classList.toggle('active', i === state.wi));
     document.querySelectorAll('.tl-win').forEach((el, i) => el.classList.toggle('active', i === state.wi));
+    updateView();
     updatePlayButton();
     renderSelectedCard();
     updateHud();
+  }
+
+  function anchorLabel(kind) {
+    return kind === 'rest' ? 'покой' : (kind === 'quasi' ? 'квазипокой' : 'нет опоры');
   }
 
   function renderSelectedCard() {
@@ -750,9 +854,25 @@
     const badge = w.included
       ? '<span class="badge ok">в фите</span>'
       : '<span class="badge no">вне фита</span>';
+    const warnNote = !w.included || (AUTO && w.anchor_kind === 'none');
     const note = w.note
-      ? `<div class="sel-note ${w.included ? 'ok' : ''}">${esc(w.note)}</div>`
+      ? `<div class="sel-note ${warnNote ? '' : 'ok'}">${esc(w.note)}</div>`
       : '';
+    let extra = '';
+    if (AUTO) {
+      const v0 = vec.norm(w.release_velocity_m_s);
+      const span = w.anchor_span_s;
+      const anchor = anchorLabel(w.anchor_kind) + (span ? ` · ${fmt(span[0], 2)}–${fmt(span[1], 2)} с` : '');
+      const sides = w.box_sides_median.map((x) => fmt(x, 2)).join('×');
+      extra = `
+      <div class="metrics">
+        <div class="metric"><span>|v₀| на старте окна</span><b>${fmt(v0, 2)} м/с</b></div>
+        <div class="metric"><span>размах пути</span><b>${fmt(w.path_extent_m, 2)} м</b></div>
+        <div class="metric"><span>бокс (медиана)</span><b>${sides}</b></div>
+      </div>
+      <div class="model-line" style="margin-top:8px"><span>опора перед окном</span><b>${anchor}</b></div>
+      <div class="model-line"><span>v₀ = (x, y, z)</span><b>${fmtVec(w.release_velocity_m_s, 2)} м/с</b></div>`;
+    }
     $('selected-card').innerHTML = `
       <div class="sel-head">
         <div>
@@ -769,6 +889,7 @@
         <div class="metric"><span>среднее |ω|</span><b>${fmt(w.mean_omega_rad_s, 2)} рад/с</b></div>
         <div class="metric"><span>максимум |ω|</span><b>${fmt(w.max_omega_rad_s, 2)} рад/с</b></div>
       </div>
+      ${extra}
       ${note}`;
   }
 
@@ -784,6 +905,13 @@
     $('hud-title').textContent = w.label;
     $('hud-window-time').textContent = `t = ${fmt(state.phase, 3)} с`;
     $('hud-omega').textContent = `|ω| = ${fmt(speed, 2)} рад/с`;
+    const boxHud = $('hud-box');
+    if (AUTO) {
+      boxHud.style.display = '';
+      boxHud.textContent = `бокс ${frame.box_sides.map((x) => fmt(x, 2)).join(' × ')}`;
+    } else {
+      boxHud.style.display = 'none';
+    }
     const badge = $('hud-badge');
     badge.textContent = w.included ? 'в фите' : 'вне фита';
     badge.className = 'badge ' + (w.included ? 'ok' : 'no');
@@ -802,13 +930,17 @@
     const fwd = cam.map((x) => -x);
     const right = vec.unit(vec.cross(fwd, [0, 0, 1]));
     const up = vec.cross(right, fwd);
-    const scale = Math.min(W, H) * 0.43 / SCENE_RADIUS * zoom;
+    const scale = Math.min(W, H) * 0.43 / view.radius * zoom;
     const cx = W * 0.5, cy = H * 0.53;
-    return (p) => [
-      cx + scale * vec.dot(p, right),
-      cy - scale * vec.dot(p, up),
-      vec.dot(p, fwd),
-    ];
+    const center = view.center;
+    return (p) => {
+      const r = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
+      return [
+        cx + scale * vec.dot(r, right),
+        cy - scale * vec.dot(r, up),
+        vec.dot(r, fwd),
+      ];
+    };
   }
 
   function strokePath3(points, color, width, alpha = 1, dash = null) {
@@ -875,6 +1007,28 @@
   let project = (p) => [0, 0, 0];
 
   function drawWorld(q) {
+    const worldCols = ['#c97878', '#71bd8e', '#7197d8'];
+    const names = ['X', 'Y', 'Z'];
+    if (AUTO) {
+      const n = 6;
+      const ext = view.gridExtent;
+      const cx = view.center[0], cy = view.center[1], z = view.floorZ;
+      for (let i = -n; i <= n; i++) {
+        const t = ext * i / n;
+        const edge = Math.abs(i) === n;
+        line3([cx + t, cy - ext, z], [cx + t, cy + ext, z], '#456178', edge ? 1.2 : 1, edge ? 0.35 : 0.22);
+        line3([cx - ext, cy + t, z], [cx + ext, cy + t, z], '#456178', edge ? 1.2 : 1, edge ? 0.35 : 0.22);
+      }
+      const axisLen = view.radius * 0.15;
+      const origin = view.axisOrigin;
+      for (let j = 0; j < 3; j++) {
+        const d = [origin[0], origin[1], origin[2]];
+        d[j] += axisLen;
+        arrow3(origin, d, worldCols[j], 1.3, 0.62);
+        label3(d, names[j], worldCols[j], 5, -3, '600 10px -apple-system, Segoe UI, sans-serif');
+      }
+      return;
+    }
     // Floor grid in the inertial frame (orthographic projection).
     const n = 4;
     for (let i = -n; i <= n; i++) {
@@ -884,8 +1038,6 @@
       line3([-GRID_EXTENT, t, FLOOR_Z], [GRID_EXTENT, t, FLOOR_Z], '#456178', edge ? 1.2 : 1, edge ? 0.35 : 0.22);
     }
     const axisLen = 0.083;
-    const worldCols = ['#c97878', '#71bd8e', '#7197d8'];
-    const names = ['X', 'Y', 'Z'];
     for (let j = 0; j < 3; j++) {
       const d = [0, 0, 0]; d[j] = axisLen;
       arrow3(ZERO, d, worldCols[j], 1.3, 0.62);
@@ -924,7 +1076,7 @@
     }
   }
 
-  function drawSensors(q) {
+  function drawSensors(q, origin = ZERO) {
     const positions = body.sensor_positions_m;
     const rotations = body.sensor_rotations_C;
     const cm = body.cm_m;
@@ -933,8 +1085,8 @@
       const C = rotations[i];
       const centerB = vec.sub(positions[i], cm);
       const base = SENSOR_BASE[i % SENSOR_BASE.length];
-      const centerW = qrot(q, centerB);
-      const vertsW = BOX_VERTS.map((v) => qrot(q, vec.add(centerB, rowVecMat(v, C))));
+      const centerW = vec.add(origin, qrot(q, centerB));
+      const vertsW = BOX_VERTS.map((v) => vec.add(origin, qrot(q, vec.add(centerB, rowVecMat(v, C)))));
       const faces = BOX_FACES.map((face) => {
         const nW = qrot(q, rowVecMat(face.n, C));
         const light = 0.48 + 0.52 * Math.max(0, vec.dot(nW, LIGHT));
@@ -989,22 +1141,73 @@
     }
   }
 
-  function drawVectors(q, omega) {
+  function drawVectors(q, omega, origin = ZERO) {
     if (!state.show.vectors) return;
     const wW = qrot(q, omega);
     const wLen = vec.norm(wW);
     if (wLen > 1e-6) {
-      const tip = vec.mul(wW, OMEGA_SCALE);
-      arrow3(ZERO, tip, '#ff9f1c', 2.7, 1);
+      const tip = vec.add(origin, vec.mul(wW, OMEGA_SCALE));
+      arrow3(origin, tip, '#ff9f1c', 2.7, 1);
       label3(tip, 'ω', '#ffb347', 7, -5, '700 14px -apple-system, Segoe UI, sans-serif');
     }
     const Lb = matVec(body.inertia_trace1, omega);
     const Ln = vec.norm(Lb);
     if (Ln > 1e-9) {
-      const tip = qrot(q, vec.mul(Lb, MOMENTUM_LEN / Ln));
-      arrow3(ZERO, tip, '#4cc9f0', 2.7, 1);
+      const tip = vec.add(origin, qrot(q, vec.mul(Lb, MOMENTUM_LEN / Ln)));
+      arrow3(origin, tip, '#4cc9f0', 2.7, 1);
       label3(tip, 'L', '#62d2f4', 7, -5, '700 14px -apple-system, Segoe UI, sans-serif');
     }
+  }
+
+  function drawTrajectory(frame) {
+    if (!state.show.path) return;
+    const pos = currentReplay().position;
+    if (!pos || pos.length < 2) return;
+    strokePath3(pos, '#ff9f1c', 1.4, 0.28, [4, 4]);
+    const upto = Math.min(pos.length, Math.max(2, Math.floor(frame.idx || 0) + 1));
+    strokePath3(pos.slice(0, upto), '#ff9f1c', 2.5, 0.95);
+    const p0 = project(pos[0]);
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(p0[0], p0[1], 3.4, 0, 2 * Math.PI);
+    ctx.fillStyle = '#ff9f1c';
+    ctx.fill();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = '#081017';
+    ctx.stroke();
+    ctx.restore();
+    label3(pos[0], 'старт', '#ffb347', 7, 15, '600 10px -apple-system, Segoe UI, sans-serif');
+  }
+
+  function drawAutoBox(frame) {
+    if (!state.show.box) return;
+    const h = frame.box_sides.map((s) => 0.5 * Math.max(s, 1e-4) * BOX_SCALE);
+    const vertsLocal = BOX_VERTS.map((v) => [v[0] / hx * h[0], v[1] / hy * h[1], v[2] / hz * h[2]]);
+    const vertsW = vertsLocal.map((v) => vec.add(frame.position, qrot(frame.box_q, v)));
+    const base = [42, 157, 143];
+    const faces = BOX_FACES.map((face) => {
+      const nW = qrot(frame.box_q, face.n);
+      const light = 0.45 + 0.55 * Math.max(0, vec.dot(nW, LIGHT));
+      const rgb = base.map((c) => Math.round(clamp(c * light, 0, 255)));
+      const pts = face.idx.map((vi) => project(vertsW[vi]));
+      const depth = pts.reduce((sum, p) => sum + p[2], 0) / pts.length;
+      return { pts, depth, fill: `rgb(${rgb[0]},${rgb[1]},${rgb[2]})` };
+    });
+    faces.sort((a, b) => b.depth - a.depth);
+    for (const face of faces) {
+      ctx.beginPath();
+      ctx.moveTo(face.pts[0][0], face.pts[0][1]);
+      for (let k = 1; k < face.pts.length; k++) ctx.lineTo(face.pts[k][0], face.pts[k][1]);
+      ctx.closePath();
+      ctx.fillStyle = face.fill;
+      ctx.globalAlpha = 0.72;
+      ctx.fill();
+      ctx.globalAlpha = 0.92;
+      ctx.strokeStyle = '#8fe3da';
+      ctx.lineWidth = 1.25;
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
   }
 
   function drawScene() {
@@ -1020,6 +1223,35 @@
     project = makeProjector();
     const frame = frameAt(state.phase);
     const q = frame.q;
+
+    if (AUTO) {
+      if (state.show.world) drawWorld(q);
+      drawTrajectory(frame);
+      drawAutoBox(frame);
+      if (state.show.sensors) drawSensors(q, frame.position);
+      if (state.show.vectors) drawVectors(q, frame.omega, frame.position);
+      const c = project(frame.position);
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(c[0], c[1], 4.2, 0, 2 * Math.PI);
+      ctx.fillStyle = '#f4f1de';
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#071015';
+      ctx.stroke();
+      ctx.restore();
+      label3(frame.position, 'ЦМ', '#f4f1de', 8, 15);
+      const w = currentWindow();
+      const anchorText = w.anchor_kind === 'rest' ? 'от покоя'
+        : (w.anchor_kind === 'quasi' ? 'от квазипокоя' : 'без опоры: v₀ принята нулевой');
+      ctx.save();
+      ctx.fillStyle = 'rgba(142, 162, 180, .72)';
+      ctx.font = '11px -apple-system, Segoe UI, sans-serif';
+      ctx.textAlign = 'right';
+      ctx.fillText(`старт траектории: ${anchorText}`, W - 14, H - 14);
+      ctx.restore();
+      return;
+    }
 
     if (state.show.world) drawWorld(q);
     if (state.show.ellipsoid) drawEllipsoid(q);
@@ -1142,6 +1374,7 @@
   // ---- boot ------------------------------------------------------------
   buildHeader();
   buildToggles();
+  buildLegend();
   buildTimeline();
   buildWindowList();
   buildSummary();

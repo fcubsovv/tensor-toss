@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from body import load_host_csv, simulate_flight, write_host_csv
+from body import Flight, load_host_csv, simulate_flight, write_host_csv
 from tensor_toss import live
 from tensor_toss.device import protocol
 from tensor_toss.device.bmi160 import FifoParser
@@ -26,6 +26,10 @@ from tensor_toss.device.timing import SENSOR_TIME_TICK_US, SensorClock
 from tensor_toss.device.transport import LinkError, Transport
 from tensor_toss.experiment import Experiment, ExperimentConfig
 from tensor_toss.experiment.importer import import_recording
+from tensor_toss.experiment.replay_report import (
+    build_replay_report,
+    write_replay_report,
+)
 from tensor_toss.experiment.window_report import (
     build_window_report,
     load_window_config,
@@ -1006,6 +1010,218 @@ def test_window_report_export():
             assert live.main(["--analyze-windows", str(csv_path)]) == 2
 
 
+def _synthetic_replay_flight(fs: float = 800.0):
+    """Две серии покой → толчок → полёт → покой для авто-реплея."""
+    rng = np.random.default_rng(321)
+    g = 9.80665
+    mass = 0.35
+    dims = np.array([0.20, 0.12, 0.08])
+    I_true = np.diag([
+        mass * (dims[1] ** 2 + dims[2] ** 2) / 12,
+        mass * (dims[0] ** 2 + dims[2] ** 2) / 12,
+        mass * (dims[0] ** 2 + dims[1] ** 2) / 12,
+    ])
+    p_true = np.array([[0.0, 0.0, 0.0], [0.06, 0.02, -0.03]])
+    cm_true = np.array([0.03, -0.01, 0.02])
+    rho = p_true - cm_true
+    rotations = np.array([
+        np.eye(3),
+        Rotation.from_euler("xyz", [70.0, -25.0, 40.0], degrees=True).as_matrix(),
+    ])
+    gyro_bias = np.array([[0.002, -0.001, 0.0015], [-0.001, 0.002, 0.0005]])
+    acc_bias = np.array([[0.01, -0.02, 0.015], [-0.01, 0.015, -0.02]])
+
+    def static(seconds: float):
+        n = int(round(seconds * fs))
+        t = np.arange(n) / fs
+        gyro = np.broadcast_to(gyro_bias[:, None, :], (2, n, 3)).copy()
+        gyro += rng.normal(0.0, 0.002, gyro.shape)
+        acc = np.empty((2, n, 3))
+        for i in range(2):
+            acc[i] = (
+                np.array([0.0, 0.0, g]) @ rotations[i].T
+                + acc_bias[i] + rng.normal(0.0, 0.02, (n, 3))
+            )
+        return t, gyro, acc
+
+    def push(seconds: float):
+        n = int(round(seconds * fs))
+        t = np.arange(n) / fs
+        gyro = np.empty((2, n, 3))
+        acc = np.empty((2, n, 3))
+        for i in range(2):
+            acc[i] = (
+                np.array([0.0, 0.0, 3.0 * g]) @ rotations[i].T
+                + acc_bias[i] + rng.normal(0.0, 0.02, (n, 3))
+            )
+            gyro[i] = gyro_bias[i] + rng.normal(0.0, 0.002, (n, 3))
+        return t, gyro, acc
+
+    def free(omega0, seed: int):
+        fl = simulate_flight(
+            I_true, np.asarray(omega0, float), rho, duration=0.45, fs=fs,
+            rotations=rotations, gyro_bias=gyro_bias, acc_bias=acc_bias,
+            gyro_noise=0.002, acc_noise=0.02, seed=seed,
+        )
+        return fl.t, fl.gyro, fl.acc
+
+    parts = [
+        static(0.35), push(0.10), free([8.0, -6.0, 5.0], 7),
+        static(0.35), push(0.10), free([-5.0, 7.0, 4.0], 8),
+        static(0.35),
+    ]
+    times, gyros, accs = [], [], []
+    offset = 0.0
+    for t, gyro, acc in parts:
+        times.append(t + offset)
+        gyros.append(gyro)
+        accs.append(acc)
+        offset += float(t[-1]) + 1.0 / fs
+    flight = Flight(
+        np.concatenate(times), np.concatenate(gyros, axis=1),
+        np.concatenate(accs, axis=1), (0, 1),
+    )
+    return flight, I_true, rotations, p_true, cm_true
+
+
+def test_replay_report_export():
+    flight, I_true, rotations, p_true, cm_true = _synthetic_replay_flight()
+    rows = []
+    for k in range(len(flight.t)):
+        for sid in range(flight.n_sensors):
+            rows.append((
+                flight.t[k] * 1e6, sid,
+                tuple(flight.acc[sid, k]), tuple(flight.gyro[sid, k]),
+            ))
+    true_norm = np.linalg.eigvalsh(I_true) / np.trace(I_true)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        csv_path = root / "capture.csv"
+        write_host_csv(str(csv_path), rows)
+
+        report, payload = build_replay_report(csv_path)
+        assert report["schema"] == "vpv.replay.v1"
+        assert report["title"] == "3D-реплей бросков · capture.csv"
+        assert report["fit"]["included_labels"] == ["Бросок 1", "Бросок 2"]
+        assert report["fit"]["shape_valid"] is True
+        assert report["processing"]["geometry_source"] == "fit_from_windows"
+        assert report["processing"]["acc_calibration"]["applied"] is False
+        got = np.array(report["fit"]["body"]["principal_moments_trace1"])
+        assert np.max(np.abs(got - true_norm)) < 0.01, (got, true_norm)
+        assert len(report["windows"]) == 2
+        for index, window in enumerate(report["windows"]):
+            assert window["index"] == index and window["label"] == f"Бросок {index + 1}"
+            assert window["included"] and window["quality"] == "ok"
+            assert window["anchor_kind"] == "rest"
+            assert window["anchor_span_s"] is not None
+            assert window["release_velocity_m_s"][2] > 1.0
+            assert window["shape_residual"] < 0.02
+            assert np.isclose(
+                np.prod(window["box_sides_median"]), 1.0, atol=2e-3,
+            )
+            assert abs(window["moment_ratios_median"][-1] - 1.0) < 1e-6
+
+        assert payload["replay"]["mode"] == "auto"
+        assert payload["replay"]["box_scale_m"] == 0.12
+        frames = payload["replay"]["windows"]
+        assert len(frames) == 2
+        for frame in frames:
+            n = len(frame["t"])
+            assert 0 < n <= payload["replay"]["max_frames"]
+            for key in ("q", "omega", "position", "box_q",
+                        "box_sides", "ratios", "residual"):
+                assert len(frame[key]) == n
+            assert frame["t"][0] == 0.0
+            assert all(b > a for a, b in zip(frame["t"], frame["t"][1:]))
+            q = np.asarray(frame["q"], float)
+            assert np.all(np.isfinite(q))
+            assert np.allclose(np.linalg.norm(q, axis=1), 1.0, atol=1e-5)
+            assert np.all(np.isfinite(np.asarray(frame["position"], float)))
+            sides = np.asarray(frame["box_sides"], float)
+            assert np.all(sides > 0.0)
+            assert np.allclose(np.prod(sides, axis=1), 1.0, atol=2e-3)
+
+        out = root / "auto"
+        report2, paths = write_replay_report(csv_path, out)
+        assert report2["schema"] == "vpv.replay.v1"
+        for key in ("report", "markdown", "viewer"):
+            assert paths[key].is_file() and paths[key].stat().st_size > 0
+        assert json.loads(paths["report"].read_text(encoding="utf-8")) == report2
+        markdown = paths["markdown"].read_text(encoding="utf-8")
+        assert "3D-реплей" in markdown and "capture.csv" in markdown
+        assert "| 2 |" in markdown and "покой" in markdown
+        html = paths["viewer"].read_text(encoding="utf-8")
+        assert "__THROW_DATA__" not in html
+        marker = '<script id="throw-data" type="application/json">'
+        start = html.index(marker) + len(marker)
+        embedded = json.loads(html[start:html.index("</script>", start)])
+        assert embedded["report"] == report2
+        assert embedded["replay"]["mode"] == "auto"
+        assert len(embedded["replay"]["windows"]) == 2
+
+        # Паспорт подставляет acc-калибровку, геометрию и масштаб бокса.
+        passport = root / "passport.json"
+        passport.write_text(json.dumps({
+            "schema": "vpv.body_passport.v1",
+            "body_id": "T",
+            "name": "Test <body>",
+            "mass_kg": 0.35,
+            "cm_in_A_m": cm_true.tolist(),
+            "sensor_mounting": {
+                "rotations_A_to_sensor": rotations.tolist(),
+                "positions_m_in_A": p_true.tolist(),
+            },
+            "equivalent_box_m": {"a": 0.20, "b": 0.12, "c": 0.08},
+            "calibration": {
+                "accel_scale_bias": {
+                    "applied": True,
+                    "scale_s": [1.0, 1.0],
+                    "bias_sensor_m_s2": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                    "limitation": "synthetic calibration",
+                },
+            },
+        }), encoding="utf-8")
+        report3, payload3 = build_replay_report(
+            csv_path, passport_path=passport,
+        )
+        assert report3["title"] == "Test <body> · 3D-реплей бросков"
+        assert report3["processing"]["geometry_source"] == "passport"
+        cal = report3["processing"]["acc_calibration"]
+        assert cal["applied"] is True and cal["source"] == "passport.json"
+        assert cal["scale_s"] == [1.0, 1.0]
+        assert cal["note"] == "synthetic calibration"
+        assert np.allclose(report3["fit"]["body"]["cm_m"], cm_true, atol=1e-3)
+        assert np.isclose(
+            payload3["replay"]["box_scale_m"],
+            np.cbrt(0.20 * 0.12 * 0.08),
+        )
+        assert len(payload3["replay"]["windows"]) == 2
+
+        cli_out = root / "cli"
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = live.main([
+                "--replay", str(csv_path), "--out-dir", str(cli_out),
+                "--passport", str(passport),
+            ])
+        assert code == 0
+        assert "replay windows=2 included=2" in stdout.getvalue()
+        assert (cli_out / "viewer.html").is_file()
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert live.main(["--replay", str(csv_path)]) == 2
+            assert live.main(["--passport", str(passport)]) == 2
+
+        bad_passport = root / "bad_passport.json"
+        bad_passport.write_text('{"schema": "unknown"}', encoding="utf-8")
+        try:
+            build_replay_report(csv_path, passport_path=bad_passport)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid passport schema must fail")
+
+
 if __name__ == "__main__":
     tests = [
         test_protocol_mask,
@@ -1025,6 +1241,7 @@ if __name__ == "__main__":
         test_flash_link_commands,
         test_flash_record_cli,
         test_window_report_export,
+        test_replay_report_export,
     ]
     for test in tests:
         test()
