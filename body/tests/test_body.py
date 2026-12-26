@@ -428,6 +428,66 @@ def test_campaign_and_report():
     assert report["absolute"]["principal_moments"] is not None
 
 
+def test_two_sensor_campaign_and_axis_frame():
+    """Два датчика: форма, ЦМ, геометрия, масштаб и ось маятника в чужой СК."""
+    rng = np.random.default_rng(41)
+    mass = 0.4
+    I_true = np.diag([0.0015, 0.0032, 0.0048])
+    p_true = np.array([
+        [0.0, 0.0, 0.0],
+        [0.07, -0.03, -0.04],
+        [0.03, 0.06, -0.05],
+    ])
+    cm_true = np.array([0.04, 0.01, -0.02])
+    rho = p_true - cm_true
+    rotations = np.array([
+        np.eye(3),
+        _random_rotation(rng),
+        _random_rotation(rng),
+    ])
+
+    # Первый бросок был на трёх датчиках, второй — после отказа третьего.
+    three = simulate_flight(
+        I_true, np.array([5.0, -7.0, 4.0]), rho, duration=0.5, fs=800.0,
+        rotations=rotations, gyro_noise=0.001, acc_noise=0.01, seed=61,
+    )
+    three = Flight(three.t, three.gyro, three.acc, (0, 1, 2))
+    two = simulate_flight(
+        I_true, np.array([-4.0, 6.0, 8.0]), rho[:2], duration=0.5, fs=800.0,
+        rotations=rotations[:2], gyro_noise=0.001, acc_noise=0.01, seed=62,
+    )
+    two = Flight(two.t, two.gyro, two.acc, (0, 1))
+
+    campaign = Campaign(mass_kg=mass)
+    campaign.add_flight(three)
+    campaign.add_flight(two)
+    shape = campaign.fit_shape()
+    assert shape is not None
+    true_norm = np.linalg.eigvalsh(I_true) / np.trace(I_true)
+    assert np.max(np.abs(shape.body.principal().moments - true_norm)) < 1e-3
+    assert np.allclose(shape.body.cm, cm_true, atol=2e-3)
+    assert np.allclose(
+        shape.body.sensors.positions[1], p_true[1] - p_true[0], atol=2e-3,
+    )
+    assert shape.diagnostics["rotation_residual"] < 0.02
+
+    # Маятник измерен вторым датчиком: ось задана в S1, не в B.
+    axis_b = np.array([1.0, 2.0, 3.0]) / np.sqrt(14.0)
+    moment_true = float(axis_b @ I_true @ axis_b)
+    distance = 0.12
+    w0 = np.sqrt(
+        mass * 9.80665 * distance / (moment_true + mass * distance ** 2)
+    )
+    t = np.arange(0.0, 5.0, 1 / 400)
+    signal = np.exp(-0.05 * t) * np.cos(w0 * t)
+    axis_s1 = axis_b @ rotations[1].T
+    fit = fit_oscillation(t, np.outer(signal, axis_s1))
+    campaign.add_pendulum(PendulumRecord("p_s1", fit, mass, distance, sensor_id=1))
+    scale = campaign.fit_absolute(shape.body)
+    assert scale is not None
+    assert np.allclose(scale.body.inertia, I_true, rtol=5e-3, atol=5e-5)
+
+
 def test_host_csv_writer_roundtrip():
     flight = _synthetic_throw()
     rows = []
@@ -449,7 +509,8 @@ def test_host_csv_writer_roundtrip():
 if __name__ == "__main__":
     tests = [test_tensor_algebra, test_flight_fit, test_scale_methods,
              test_csv_and_full_passport, test_segmentation,
-             test_campaign_and_report, test_host_csv_writer_roundtrip]
+             test_campaign_and_report, test_two_sensor_campaign_and_axis_frame,
+             test_host_csv_writer_roundtrip]
     for test in tests:
         test()
         print("ok", test.__name__)

@@ -5,6 +5,7 @@ experiment (сегментация, кампания, отчёт); io и simulat
 """
 
 from .core.flight import Flight
+from .core.kinematics import orientations
 from .core.model import Body, SensorArray
 from .core.tensor import (
     INERTIA_BASIS,
@@ -29,6 +30,7 @@ from .experiment.segment import (
     search_oscillation,
 )
 from .identification.fit import FlightFit, fit_flights
+from .identification.inertia import shape_system
 from .io.csv import flight_from_channels, load_host_csv, write_host_csv
 from .scaling.inertia import (
     ScaleResult,
@@ -75,6 +77,7 @@ __all__ = [
     "from_components",
     "jsonable",
     "load_host_csv",
+    "orientations",
     "pendulum_scale",
     "physical_pendulum",
     "principal",
@@ -83,6 +86,7 @@ __all__ = [
     "scale_inertia",
     "search_flight",
     "search_oscillation",
+    "shape_system",
     "shift",
     "simulate_flight",
     "to_components",
