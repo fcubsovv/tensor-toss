@@ -2,11 +2,14 @@
 
 import argparse
 import csv
+import math
 import shutil
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+from body.identification.tracking import DEFAULT_WINDOW_S
 
 from .config import (
     DEFAULT_BODY_ID,
@@ -81,6 +84,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="auto-detect flights in CSV and build JSON/MD/HTML replay")
     p.add_argument("--passport", metavar="JSON",
                    help="optional body passport for --replay (acc calibration, geometry)")
+    p.add_argument(
+        "--inertia-window", type=float, metavar="SECONDS",
+        help="sliding inertia-shape approximation window for --replay "
+             f"(default: {DEFAULT_WINDOW_S:g} s)",
+    )
     return p
 
 
@@ -404,6 +412,10 @@ def _run_replay(args) -> int:
     try:
         report, paths = write_replay_report(
             args.replay, args.out_dir, passport_path=args.passport,
+            track_window_s=(
+                DEFAULT_WINDOW_S if args.inertia_window is None
+                else args.inertia_window
+            ),
         )
     except (OSError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
@@ -434,6 +446,12 @@ def _validate_args(args) -> str | None:
         return "--raw-out requires --flash-get"
     if args.passport and not args.replay:
         return "--passport requires --replay"
+    if args.inertia_window is not None and not args.replay:
+        return "--inertia-window requires --replay"
+    if args.inertia_window is not None and (
+        not math.isfinite(args.inertia_window) or args.inertia_window <= 0.0
+    ):
+        return "--inertia-window must be positive and finite"
     if args.windows_config and not args.analyze_windows:
         return "--windows-config requires --analyze-windows"
     if args.out_dir and not (args.analyze_windows or args.replay):

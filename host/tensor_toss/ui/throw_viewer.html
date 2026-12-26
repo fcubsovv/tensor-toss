@@ -112,6 +112,7 @@
   }
   .badge.ok { color: var(--good); background: rgba(98, 201, 138, .1); }
   .badge.no { color: var(--bad); background: rgba(230, 107, 91, .11); }
+  .badge.gap { color: var(--blue); background: rgba(102, 169, 255, .11); }
   .legend {
     position: absolute;
     left: 14px;
@@ -405,12 +406,12 @@
           <span class="badge ok" id="hud-badge">в фите</span>
         </div>
       </div>
-      <div class="hint">ЛКМ — вращать камеру<br>колесо — масштаб<br>Пробел — пуск/пауза · ←/→ — окна</div>
+      <div class="hint">ЛКМ — вращать камеру<br>колесо — масштаб<br>Пробел — пуск/пауза · ←/→ — броски</div>
       <div class="legend" id="legend"></div>
     </div>
     <div class="timeline-wrap">
       <div class="tl-head">
-        <span id="timeline-title">Вся запись · окна свободного полёта</span>
+        <span id="timeline-title">Вся запись · окна бросков выделены</span>
         <span class="tl-legend">
           <span><i style="background:#2a9d8f"></i>в фите</span>
           <span><i style="background:#b45c50"></i>исключено</span>
@@ -461,6 +462,13 @@
   const report = DATA.report;
   const replay = DATA.replay.windows;
   const AUTO = DATA.replay.mode === 'auto';
+  const TIMELINE = AUTO && DATA.replay.timeline
+    ? DATA.replay.timeline : null;
+  const GLOBAL = Boolean(
+    TIMELINE && Array.isArray(TIMELINE.t) && TIMELINE.t.length > 1
+  );
+  const T_START = Number(report.source.t_start_s);
+  const T_END = Number(report.source.t_end_s);
   const BOX_SCALE = Number(DATA.replay.box_scale_m) || 0.12;
   const windows = report.windows;
   const body = report.fit.body;
@@ -536,6 +544,7 @@
     speed: 0.5,
     loop: true,
     phase: 0,
+    activeWi: undefined,
     cam: { ...CAM_DEFAULT },
     show: AUTO ? {
       path: true, box: true, sensors: true, vectors: true, world: true,
@@ -596,10 +605,21 @@
 
   function currentWindow() { return windows[state.wi]; }
   function currentReplay() { return replay[state.wi]; }
-  function sampleDuration() { return Math.max(1e-6, currentWindow().duration_s); }
+  function sampleDuration() {
+    if (GLOBAL) return Math.max(1e-6, T_END - T_START);
+    return Math.max(1e-6, currentWindow().duration_s);
+  }
 
-  function frameAt(phase) {
-    const rw = currentReplay();
+  function windowAt(tAbs) {
+    for (let i = 0; i < windows.length; i++) {
+      const w = windows[i];
+      if (tAbs >= w.start_s - 1e-7 && tAbs <= w.end_s + 1e-7) return i;
+    }
+    return -1;
+  }
+
+  function frameForWindow(wi, phase) {
+    const rw = replay[wi];
     const ts = rw.t;
     const p = clamp(phase, 0, ts[ts.length - 1]);
     let lo = 0, hi = ts.length - 1;
@@ -619,8 +639,52 @@
       box_q: slerp(rw.box_q[lo], rw.box_q[hi], u),
       box_sides: lerp3(rw.box_sides[lo], rw.box_sides[hi], u),
       ratios: lerp3(rw.ratios[lo], rw.ratios[hi], u),
+      residual: lerp(rw.residual[lo], rw.residual[hi], u),
       idx: lo + u * (hi - lo),
     };
+  }
+
+  function frameAt(phase, wi = state.wi) {
+    return frameForWindow(wi, phase);
+  }
+
+  function frameAtTimeline(tAbs) {
+    const ts = TIMELINE.t;
+    const p = clamp(tAbs, ts[0], ts[ts.length - 1]);
+    let lo = 0, hi = ts.length - 1;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (ts[mid] <= p) lo = mid; else hi = mid;
+    }
+    const u = hi > lo ? clamp((p - ts[lo]) / Math.max(1e-12, ts[hi] - ts[lo]), 0, 1) : 0;
+    return {
+      q: slerp(TIMELINE.q[lo], TIMELINE.q[hi], u),
+      omega: lerp3(TIMELINE.omega[lo], TIMELINE.omega[hi], u),
+      position: lerp3(TIMELINE.position[lo], TIMELINE.position[hi], u),
+      box_q: slerp(TIMELINE.box_q[lo], TIMELINE.box_q[hi], u),
+      box_sides: lerp3(TIMELINE.box_sides[lo], TIMELINE.box_sides[hi], u),
+      ratios: lerp3(TIMELINE.ratios[lo], TIMELINE.ratios[hi], u),
+      residual: lerp(TIMELINE.residual[lo], TIMELINE.residual[hi], u),
+      idx: lo + u * (hi - lo),
+    };
+  }
+
+  function currentFrame() {
+    if (GLOBAL) {
+      const tAbs = clamp(T_START + state.phase, T_START, T_END);
+      const wi = windowAt(tAbs);
+      if (wi >= 0) {
+        const frame = frameForWindow(wi, tAbs - windows[wi].start_s);
+        frame.window_index = wi;
+        frame.inFlight = true;
+        return frame;
+      }
+      const frame = frameAtTimeline(tAbs);
+      frame.window_index = -1;
+      frame.inFlight = false;
+      return frame;
+    }
+    return frameForWindow(state.wi, state.phase);
   }
 
   function classifyResidual(r) {
@@ -650,14 +714,20 @@
     if (AUTO) {
       const cal = report.processing.acc_calibration || {};
       chips.push(`<span class="chip">acc <b>${cal.applied ? 'паспорт' : 'сырой'}</b></span>`);
+      const tracking = report.processing.inertia_tracking || {};
+      if (tracking.window_s != null) {
+        chips.push(`<span class="chip">окно I(t) <b>${fmt(tracking.window_s, 2)}</b> с</span>`);
+      }
       if (!report.fit.shape_valid) {
         chips.push('<span class="chip" style="color:var(--warn)">форма <b>вне допустимой области</b></span>');
       }
     }
     $('meta-chips').innerHTML = chips.join('');
-    $('window-note').textContent = AUTO
-      ? 'Автопоиск окон полёта. Бокс — скользящая форма I(t); траектория привязана к гравитации в точке старта.'
-      : 'B — оси и начало S0. Кликните окно или блок на шкале времени.';
+    $('window-note').textContent = GLOBAL
+      ? 'Анимация идёт по всей записи. Внутри окон бросков — точные траектория и скользящая форма I(t); бокс ориентирован по осям B (S0) и вращается вместе с датчиками; вне окон — приближённое движение по гироскопу и акселерометру.'
+      : (AUTO
+        ? 'Автопоиск окон полёта. Бокс — скользящая форма I(t) в осях B (S0), вращается вместе с датчиками; траектория привязана к гравитации в точке старта.'
+        : 'B — оси и начало S0. Кликните окно или блок на шкале времени.');
   }
 
   function buildToggles() {
@@ -691,7 +761,7 @@
     if (AUTO) {
       $('legend').innerHTML = [
         sw('#ff9f1c', 'траектория'),
-        sw('#2a9d8f', 'пропорциональный бокс'),
+        sw('#2a9d8f', 'пропорциональный бокс (оси B)'),
         sw('#2a9d8f', 'S0 / B'),
         sw('#ee8a4e', 'S1'),
         sw('#ff9f1c', 'ω'),
@@ -705,7 +775,9 @@
         sw('#7c94ff', 'эллипсоид инерции'),
       ].join('');
     }
-    if (AUTO) $('timeline-title').textContent = 'Вся запись · автоматически найденные окна полёта';
+    if (AUTO) $('timeline-title').textContent = GLOBAL
+      ? 'Вся запись · окна бросков выделены'
+      : 'Вся запись · автоматически найденные окна полёта';
   }
 
   function buildTimeline() {
@@ -738,6 +810,19 @@
     tl.querySelectorAll('.tl-win').forEach((el) => {
       el.addEventListener('click', () => selectWindow(Number(el.dataset.i), true));
     });
+    if (GLOBAL) {
+      tl.addEventListener('click', (ev) => {
+        if (ev.target && ev.target.closest && ev.target.closest('.tl-win')) return;
+        const rect = tl.getBoundingClientRect();
+        if (rect.width <= 0) return;
+        const f = clamp((ev.clientX - rect.left) / rect.width, 0, 1);
+        state.phase = f * sampleDuration();
+        state.playing = false;
+        state.activeWi = undefined;
+        updatePlayButton();
+        updateHud();
+      });
+    }
   }
 
   function buildWindowList() {
@@ -799,8 +884,8 @@
     }
     const summaryNote = AUTO
       ? (report.fit.shape_valid
-        ? 'Пропорциональный бокс строится из скользящей формы I(t)/tr I; его объём постоянен, меняются только отношения сторон. Абсолютный масштаб не определён.'
-        : 'Общая форма вне допустимой области (моменты/треугольное неравенство): бокс показан по регуляризованной нейтральной форме; трактуйте анимацию как иллюстративную.')
+        ? 'Пропорциональный бокс ориентирован по фиксированным осям B (S0) и вращается вместе с датчиками; его стороны строятся по диагонали скользящей формы I(t)/tr I в B (внедиагональные компоненты не отображаются). Объём постоянен, абсолютный масштаб не определён.'
+        : 'Общая форма вне допустимой области (моменты/треугольное неравенство): бокс показан по регуляризованной нейтральной форме в осях B; трактуйте анимацию как иллюстративную.')
       : 'Абсолютный масштаб в кг·м² не определён: свободный полёт даёт только I/tr I. Эллипсоид и оси привязаны к ЦМ; эллипсоид показан в условном масштабе.';
     lines.push(`<div class="model-note">${summaryNote}</div>`);
     $('summary-body').innerHTML = lines.join('');
@@ -811,6 +896,30 @@
       view = {
         center: [0, 0, 0], radius: SCENE_RADIUS, floorZ: FLOOR_Z,
         gridExtent: GRID_EXTENT, axisOrigin: [0, 0, 0],
+      };
+      return;
+    }
+    if (GLOBAL) {
+      const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+      const includePositions = (positions) => {
+        if (!positions) return;
+        for (const p of positions) {
+          for (let j = 0; j < 3; j++) {
+            mn[j] = Math.min(mn[j], p[j]);
+            mx[j] = Math.max(mx[j], p[j]);
+          }
+        }
+      };
+      includePositions(TIMELINE.position);
+      for (const rw of replay) includePositions(rw.position);
+      const center = mn.map((x, j) => 0.5 * (x + mx[j]));
+      const diag = vec.norm(vec.sub(mx, mn));
+      const radius = Math.max(0.20, 0.58 * diag + 0.65 * BOX_SCALE);
+      const floorZ = mn[2] - Math.max(0.04, 0.24 * radius);
+      const gridExtent = Math.max(0.25, 1.05 * radius);
+      view = {
+        center, radius, floorZ, gridExtent,
+        axisOrigin: [center[0], center[1], floorZ],
       };
       return;
     }
@@ -832,6 +941,16 @@
 
   function selectWindow(index, autoplay) {
     state.wi = clamp(index, 0, windows.length - 1);
+    if (GLOBAL) {
+      state.phase = clamp(windows[state.wi].start_s - T_START, 0, sampleDuration());
+      state.playing = Boolean(autoplay);
+      state.activeWi = undefined;
+      $('scrub').value = (state.phase / sampleDuration()).toFixed(4);
+      updateView();
+      updatePlayButton();
+      updateHud();
+      return;
+    }
     state.phase = 0;
     state.playing = Boolean(autoplay);
     $('scrub').value = 0;
@@ -893,17 +1012,55 @@
       ${note}`;
   }
 
+  function renderGapCard(tAbs) {
+    let prev = null, next = null;
+    for (const w of windows) {
+      if (w.end_s <= tAbs + 1e-9 && (!prev || w.end_s > prev.end_s)) prev = w;
+      if (w.start_s >= tAbs - 1e-9 && (!next || w.start_s < next.start_s)) next = w;
+    }
+    const lines = [];
+    if (prev) {
+      lines.push(`<div class="model-line" style="margin-top:8px"><span>предыдущее окно</span><b>${esc(prev.label)} · ${fmt(prev.end_s, 2)} с</b></div>`);
+    }
+    if (next) {
+      lines.push(`<div class="model-line"><span>следующее окно</span><b>${esc(next.label)} · ${fmt(next.start_s, 2)} с</b></div>`);
+    }
+    $('selected-card').innerHTML = `
+      <div class="sel-head">
+        <div>
+          <div class="sel-title">Вне броска</div>
+          <div class="sel-time">${fmt(tAbs, 2)} с · приближённая отрисовка</div>
+        </div>
+        <div class="sel-res">
+          <b style="color:var(--blue)">≈</b>
+          <small>вне точных окон</small>
+        </div>
+      </div>
+      <div class="sel-note">Вне окна броска тело, бокс и положение дорисовываются приближённо: ориентация по гироскопу, движение ЦМ — интегрирование акселерометра с привязкой к границам окон и удержанием в покое. Траектории бросков в окнах не изменяются.</div>
+      ${lines.join('')}`;
+  }
+
+  function updateActiveContext(wi, tAbs) {
+    if (state.activeWi === wi) return;
+    state.activeWi = wi;
+    document.querySelectorAll('.win-item').forEach((el, i) => el.classList.toggle('active', i === wi));
+    document.querySelectorAll('.tl-win').forEach((el, i) => el.classList.toggle('active', i === wi));
+    if (wi >= 0) {
+      state.wi = wi;
+      renderSelectedCard();
+    } else {
+      renderGapCard(tAbs);
+    }
+  }
+
   function updatePlayButton() {
     const b = $('play-btn');
     b.textContent = state.playing ? '⏸ Пауза' : '▶ Пуск';
   }
 
   function updateHud() {
-    const w = currentWindow();
-    const frame = frameAt(state.phase);
+    const frame = currentFrame();
     const speed = vec.norm(frame.omega);
-    $('hud-title').textContent = w.label;
-    $('hud-window-time').textContent = `t = ${fmt(state.phase, 3)} с`;
     $('hud-omega').textContent = `|ω| = ${fmt(speed, 2)} рад/с`;
     const boxHud = $('hud-box');
     if (AUTO) {
@@ -912,6 +1069,32 @@
     } else {
       boxHud.style.display = 'none';
     }
+    if (GLOBAL) {
+      const tAbs = clamp(T_START + state.phase, T_START, T_END);
+      const wi = frame.window_index;
+      const w = wi >= 0 ? windows[wi] : null;
+      updateActiveContext(wi, tAbs);
+      $('hud-title').textContent = w ? w.label : 'Вне броска';
+      $('hud-window-time').textContent = `t = ${fmt(tAbs, 3)} с`;
+      const badge = $('hud-badge');
+      if (w) {
+        badge.textContent = w.included ? 'в фите' : 'вне фита';
+        badge.className = 'badge ' + (w.included ? 'ok' : 'no');
+      } else {
+        badge.textContent = 'вне броска';
+        badge.className = 'badge gap';
+      }
+      $('time-readout').textContent = `${fmt(tAbs, 3)} / ${fmt(T_END, 3)} с`;
+      const tl = $('tl-playhead');
+      if (tl) {
+        const span = Math.max(1e-9, T_END - T_START);
+        tl.style.left = (100 * clamp((tAbs - T_START) / span, 0, 1)) + '%';
+      }
+      return;
+    }
+    const w = currentWindow();
+    $('hud-title').textContent = w.label;
+    $('hud-window-time').textContent = `t = ${fmt(state.phase, 3)} с`;
     const badge = $('hud-badge');
     badge.textContent = w.included ? 'в фите' : 'вне фита';
     badge.className = 'badge ' + (w.included ? 'ok' : 'no');
@@ -1161,6 +1344,35 @@
 
   function drawTrajectory(frame) {
     if (!state.show.path) return;
+    if (GLOBAL) {
+      // Все найденные траектории — тонким пунктиром, активная — ярко.
+      for (let wi = 0; wi < replay.length; wi++) {
+        const pos = replay[wi].position;
+        if (!pos || pos.length < 2) continue;
+        const col = windows[wi].included ? '#ff9f1c' : '#e66b5b';
+        strokePath3(pos, col, 1.2, windows[wi].included ? 0.20 : 0.17, [4, 4]);
+      }
+      const wi = frame.window_index;
+      if (wi < 0) return;
+      const pos = replay[wi].position;
+      if (!pos || pos.length < 2) return;
+      const col = windows[wi].included ? '#ff9f1c' : '#e66b5b';
+      strokePath3(pos, col, 1.4, 0.30, [4, 4]);
+      const upto = Math.min(pos.length, Math.max(2, Math.floor(frame.idx || 0) + 1));
+      strokePath3(pos.slice(0, upto), col, 2.6, 0.96);
+      const p0 = project(pos[0]);
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(p0[0], p0[1], 3.4, 0, 2 * Math.PI);
+      ctx.fillStyle = col;
+      ctx.fill();
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = '#081017';
+      ctx.stroke();
+      ctx.restore();
+      label3(pos[0], 'старт', col, 7, 15, '600 10px -apple-system, Segoe UI, sans-serif');
+      return;
+    }
     const pos = currentReplay().position;
     if (!pos || pos.length < 2) return;
     strokePath3(pos, '#ff9f1c', 1.4, 0.28, [4, 4]);
@@ -1221,7 +1433,7 @@
     ctx.fillRect(0, 0, W, H);
 
     project = makeProjector();
-    const frame = frameAt(state.phase);
+    const frame = currentFrame();
     const q = frame.q;
 
     if (AUTO) {
@@ -1241,14 +1453,25 @@
       ctx.stroke();
       ctx.restore();
       label3(frame.position, 'ЦМ', '#f4f1de', 8, 15);
-      const w = currentWindow();
-      const anchorText = w.anchor_kind === 'rest' ? 'от покоя'
-        : (w.anchor_kind === 'quasi' ? 'от квазипокоя' : 'без опоры: v₀ принята нулевой');
+      let detail = 'вне окна броска · приближённо (гироскоп/акселерометр)';
+      if (GLOBAL) {
+        if (frame.window_index >= 0) {
+          const w = windows[frame.window_index];
+          const anchorText = w.anchor_kind === 'rest' ? 'от покоя'
+            : (w.anchor_kind === 'quasi' ? 'от квазипокоя' : 'без опоры: v₀ принята нулевой');
+          detail = `${w.label} · старт траектории: ${anchorText}`;
+        }
+      } else {
+        const w = currentWindow();
+        const anchorText = w.anchor_kind === 'rest' ? 'от покоя'
+          : (w.anchor_kind === 'quasi' ? 'от квазипокоя' : 'без опоры: v₀ принята нулевой');
+        detail = `старт траектории: ${anchorText}`;
+      }
       ctx.save();
       ctx.fillStyle = 'rgba(142, 162, 180, .72)';
       ctx.font = '11px -apple-system, Segoe UI, sans-serif';
       ctx.textAlign = 'right';
-      ctx.fillText(`старт траектории: ${anchorText}`, W - 14, H - 14);
+      ctx.fillText(detail, W - 14, H - 14);
       ctx.restore();
       return;
     }
@@ -1312,11 +1535,36 @@
     state.playing = !state.playing;
     updatePlayButton();
   });
-  $('prev-win').addEventListener('click', () => selectWindow((state.wi - 1 + windows.length) % windows.length, true));
-  $('next-win').addEventListener('click', () => selectWindow((state.wi + 1) % windows.length, true));
+  function stepWindow(direction) {
+    if (!GLOBAL) {
+      selectWindow((state.wi + direction + windows.length) % windows.length, true);
+      return;
+    }
+    const tAbs = clamp(T_START + state.phase, T_START, T_END);
+    const active = windowAt(tAbs);
+    let target = 0;
+    if (active >= 0) {
+      target = (active + direction + windows.length) % windows.length;
+    } else if (direction < 0) {
+      target = windows.length - 1;
+      for (let i = windows.length - 1; i >= 0; i--) {
+        if (windows[i].start_s < tAbs) { target = i; break; }
+      }
+    } else {
+      target = 0;
+      for (let i = 0; i < windows.length; i++) {
+        if (windows[i].start_s > tAbs) { target = i; break; }
+      }
+    }
+    selectWindow(target, true);
+  }
+
+  $('prev-win').addEventListener('click', () => stepWindow(-1));
+  $('next-win').addEventListener('click', () => stepWindow(1));
   $('scrub').addEventListener('input', () => {
     state.phase = Number($('scrub').value) * sampleDuration();
     state.playing = false;
+    if (GLOBAL) state.activeWi = undefined;
     updatePlayButton();
     updateHud();
   });
@@ -1379,7 +1627,16 @@
   buildWindowList();
   buildSummary();
   resizeCanvas();
-  selectWindow(state.wi, true);
+  if (GLOBAL) {
+    updateView();
+    state.phase = 0;
+    state.playing = true;
+    state.activeWi = undefined;
+    updatePlayButton();
+    updateHud();
+  } else {
+    selectWindow(state.wi, true);
+  }
   requestAnimationFrame(tick);
 })();
 </script>

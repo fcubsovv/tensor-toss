@@ -82,8 +82,8 @@ from body import (
     Campaign, PendulumRecord,
     search_flight, search_oscillation,
     detect_flights, DetectConfig,
-    prepare_motion, trajectory_window,
-    track_flight_inertia, box_sides_from_ratios,
+    prepare_motion, trajectory_window, integrate_motion,
+    track_flight_inertia, box_sides_from_ratios, box_sides_from_axis_moments,
     load_host_csv, write_host_csv,
     orientations, shape_system,
     simulate_flight,
@@ -97,7 +97,7 @@ from body import (
 | Колебания | `fit_oscillation`, `axis_from_gyro`, `physical_pendulum`, `Oscillation`, `AxisMoment` | ось, частота, момент маятника |
 | Масштаб | `scale_inertia`, `pendulum_scale`, `trifilar_moment`, `torsion_constant`, `torsion_moment` | абсолютный `I_C` |
 | Сегментация | `search_flight`, `search_oscillation`, конфиги | окна опытов |
-| Авто-реплей | `detect_flights`, `DetectConfig`, `prepare_motion`, `trajectory_window`, `track_flight_inertia`, `box_sides_from_ratios`, `apply_acc_calibration` | окна полёта, опоры, траектория ЦМ, скользящая форма и пропорциональный бокс |
+| Авто-реплей | `detect_flights`, `DetectConfig`, `prepare_motion`, `trajectory_window`, `integrate_motion`, `track_flight_inertia`, `box_sides_from_ratios`, `box_sides_from_axis_moments`, `apply_acc_calibration` | окна полёта, опоры, траектория ЦМ, приближённое движение вне окон, скользящая форма и пропорциональный бокс |
 | Кампания | `Campaign`, `PendulumRecord` | накопление и пересчёт |
 | Отчёт | `build_report`, `format_markdown`, `jsonable` | `summary.json/.md` |
 | CSV | `load_host_csv`, `write_host_csv`, `flight_from_channels` | обмен с host |
@@ -344,10 +344,12 @@ stateDiagram-v2
 | Модуль/функция | Что делает |
 |---|---|
 | `experiment/windows.py` · `detect_flights` | ищет окна покоя/квазипокоя, сканирует качество формы скользящей ковариацией, по первому датчику устойчиво оценивает `rho0` с триммингом, выделяет участки с $\lvert a_0-M\rho_0\rvert<0.55g$, уточняет окна общим `fit_flights` и помечает несовместимые `included=false` |
-| `identification/tracking.py` · `track_flight_inertia` | в окне ~0.4 с решает $(C(t)+\lambda I)c=\lambda c_{ref}$, $\lambda=w\operatorname{tr}C/6$, $w=0.05$; главные моменты проецируются в допустимую область $I_{\max}\le 0.92(I_1+I_2)$, оси выравниваются по знаку |
-| `box_sides_from_ratios` | стороны $a_i\propto\sqrt{6(I_j+I_k-I_i)}$ с нормировкой $abc=1$; вырожденная/отрицательная оценка даёт изотропный бокс или проекцию к опорной форме |
+| `identification/tracking.py` · `track_flight_inertia` | в скользящем окне (по умолчанию ~0.2 с, параметр `window_s` / `--inertia-window`) решает $(C(t)+\lambda I)c=\lambda c_{ref}$, $\lambda=w\operatorname{tr}C/6$, $w=0.05$; для бокса берутся диагональные моменты $I_{xx},I_{yy},I_{zz}$ в фиксированных осях B (S0), проецируются в допустимую область $I_{\max}\le 0.92(I_1+I_2)$ с сохранением порядка осей; бокс вращается по датчикам, собственные векторы тензора для ориентации не используются |
+| `box_sides_from_axis_moments` | стороны бокса вдоль фиксированных осей B: $a_i\propto\sqrt{6(I_j+I_k-I_i)}$, нормировка $abc=1$; порядок осей сохраняется |
+| `box_sides_from_ratios` | тот же расчёт для отсортированных главных моментов (диагностика/совместимость): $a_i\propto\sqrt{6(I_j+I_k-I_i)}$ с нормировкой $abc=1$; вырожденная/отрицательная оценка даёт изотропный бокс или проекцию к опорной форме |
 | `identification/motion.py` · `prepare_motion` | приводит `gyro`/`acc` всех датчиков в B, считает $a_{ext}$ как среднее $a_i-M(\omega)\rho_i$ (Савицкий–Голей $\dot\omega$, 0.04 с), интегрирует относительную ориентацию |
 | `trajectory_window` | выбирает последнюю опору перед окном: строгий покой или квазипокой ($\lvert a_{ext}\rvert\approx g$, малое $\lvert\omega\rvert$); привязывает ориентацию к $+z$ по $a_{ext}$ в опоре и интегрирует $R a_{ext}-g e_z$ методом трапеций от $v=0$; при отсутствии опоры `anchor_kind="none"` и траектория условна |
+| `integrate_motion` | интегрирует мировое ускорение ЦМ методом трапеций; заданные начальные/конечные позиция и скорость выполняются гладкой полиномиальной поправкой (при только конечной опоре — интегрирование назад). Используется для приближённого движения вне окон броска: gyro-ориентация + акселерометр + удержание на найденном покое. |
 | `apply_acc_calibration` | покомпонентно применяет к `acc` паспортные `(a-b)/s` в осях датчиков |
 
 Скользящая форма в коротком окне обычно возбуждает не все три оси, поэтому
@@ -412,7 +414,7 @@ PYTHONPATH=. python3 body/examples/from_csv.py capture.csv
 | `test_campaign_and_report` | накопление с физическими id, форма, масштаб, `summary.md` |
 | `test_two_sensor_campaign_and_axis_frame` | два датчика; отказ третьего между бросками (пересечение 3→2), ЦМ/`p_1`, ось маятника из S1 переводится в `B` через $C_1$ |
 | `test_host_csv_writer_roundtrip` | запись/чтение длинного CSV |
-| `test_auto_detect_track_trajectory` | синтетическая запись покой→толчок→полёт→покой: автоокно и опоры, форма/ЦМ/`p_1`, траектория от покоя, скользящий бокс единичного объёма, проекция некорректных моментов |
+| `test_auto_detect_track_trajectory` | синтетическая запись покой→толчок→полёт→покой: автоокно и опоры, форма/ЦМ/`p_1`, траектория от покоя, скользящий бокс единичного объёма в осях B, настраиваемое окно формы, проекция некорректных моментов |
 
 ## Ограничения `body/`
 

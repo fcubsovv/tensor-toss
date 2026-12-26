@@ -1,11 +1,16 @@
 """Скользящая оценка формы тензора инерции и пропорций бокса.
 
-В каждом окне шириной ~0.4 с решается регуляризованная система
-R(t) I omega(t) = L0 (центрирование по времени исключает L0). Слабая
-регуляризация к общему тензору формы нужна, потому что одно короткое окно
-обычно не возбуждает все три главные оси. Из отношений главных моментов
-строятся стороны однородного параллелепипеда с единичным объёмом:
+В каждом окне шириной ~0.2 с (параметр `window_s`) решается
+регуляризованная система R(t) I omega(t) = L0 (центрирование по времени
+исключает L0). Слабая регуляризация к общему тензору формы нужна, потому
+что одно короткое окно обычно не возбуждает все три главные оси.
+
+Бокс строится в фиксированных осях B (осях первого датчика), а не по
+собственным векторам тензора: из диагональных компонент I_xx, I_yy, I_zz
+в B получаются стороны однородного параллелепипеда единичного объёма:
     a_i^2 ∝ I_j + I_k - I_i  (i != j != k).
+Поэтому бокс вращается вместе с датчиками, а не «подстраивает» поворот
+под мгновенные собственные оси оценки I(t).
 """
 from __future__ import annotations
 
@@ -18,12 +23,11 @@ from ..core.kinematics import orientations
 from ..core.tensor import (
     INERTIA_BASIS,
     from_components,
-    principal,
     to_components,
 )
 from .motion import body_kinematics
 
-DEFAULT_WINDOW_S = 0.4
+DEFAULT_WINDOW_S = 0.2
 DEFAULT_PRIOR_WEIGHT = 0.05
 MIN_WINDOW_SAMPLES = 8
 
@@ -42,7 +46,12 @@ class ShapeScan:
 
 @dataclass(frozen=True)
 class InertiaTrack:
-    """Покадровая форма I/tr(I), главные оси и пропорциональный бокс."""
+    """Покадровая форма I/tr(I), оси бокса в B и пропорциональный бокс.
+
+    `axes` — фиксированный базис бокса в B (единичная матрица: оси B/S0);
+    `ratios` — отношения диагональных моментов в B к максимальному;
+    `box_sides` — стороны бокса вдоль осей B (произведение сторон = 1).
+    """
 
     t: np.ndarray
     ratios: np.ndarray
@@ -233,20 +242,118 @@ def box_sides_from_ratios(
 
     ratios — главные моменты в любом масштабе; возвращаются стороны вдоль
     соответствующих главных осей (первая — вдоль минимального момента).
+    Для бокса в фиксированных осях B см. `box_sides_from_axis_moments`.
     """
     fallback = None if fallback_ratios is None else np.asarray(fallback_ratios, float)
     projected = _project_moments(ratios, fallback)
     return _sides_from_projected(projected)
 
 
-def _align_axes(axes: np.ndarray, previous: np.ndarray | None) -> np.ndarray:
-    if previous is None:
-        return axes
-    aligned = axes.copy()
-    for j in range(3):
-        if float(np.dot(aligned[:, j], previous[:, j])) < 0.0:
-            aligned[:, j] *= -1.0
-    return aligned
+def _axis_margin(fallback: np.ndarray | None) -> float:
+    if fallback is None:
+        return BOX_TRIANGLE_MARGIN
+    ref = np.asarray(fallback, float)
+    if (ref.shape != (3,) or not np.all(np.isfinite(ref))
+            or np.any(ref <= 0.0)):
+        return BOX_TRIANGLE_MARGIN
+    total = float(ref.sum())
+    if total <= 0.0:
+        return BOX_TRIANGLE_MARGIN
+    ratio = max(
+        float(ref[i] / max(total - float(ref[i]), 1e-30))
+        for i in range(3)
+    )
+    return min(0.995, max(BOX_TRIANGLE_MARGIN, ratio + 0.01))
+
+
+def _axis_feasible(
+    moments: np.ndarray,
+    margin: float = BOX_TRIANGLE_MARGIN,
+) -> bool:
+    m = np.asarray(moments, float)
+    if (m.shape != (3,) or not np.all(np.isfinite(m))
+            or np.any(m <= 0.0)):
+        return False
+    total = float(m.sum())
+    return all(float(m[i]) <= margin * (total - float(m[i])) for i in range(3))
+
+
+def _axis_reference(
+    fallback: np.ndarray | None,
+    margin: float,
+) -> np.ndarray:
+    if fallback is None:
+        arr = np.ones(3)
+    else:
+        arr = np.asarray(fallback, float)
+        if (arr.shape != (3,) or not np.all(np.isfinite(arr))
+                or np.any(arr <= 0.0)):
+            arr = np.ones(3)
+        else:
+            arr = np.maximum(arr, 1e-12).copy()
+    for _ in range(64):
+        changed = False
+        total = float(arr.sum())
+        for i in range(3):
+            limit = margin * (total - float(arr[i]))
+            if arr[i] > limit:
+                arr[i] = limit
+                total = float(arr.sum())
+                changed = True
+        if not changed:
+            break
+    return arr
+
+
+def _project_axis_moments(
+    moments: np.ndarray,
+    fallback: np.ndarray | None,
+) -> np.ndarray:
+    """Привести диагональные моменты в B к области пропорций бокса.
+
+    Порядок осей B сохраняется (в отличие от `_project_moments`, который
+    сортирует главные моменты).
+    """
+    local = np.asarray(moments, float)
+    ref_in = None if fallback is None else np.asarray(fallback, float)
+    margin = _axis_margin(ref_in)
+    ref = _axis_reference(ref_in, margin)
+    if (local.shape != (3,) or not np.all(np.isfinite(local))
+            or np.any(local <= 0.0)):
+        return ref
+    if _axis_feasible(local, margin):
+        return local.copy()
+
+    def mixed(alpha: float) -> np.ndarray:
+        return (1.0 - alpha) * local + alpha * ref
+
+    if not _axis_feasible(ref, margin):
+        return np.ones(3)
+    lo, hi = 0.0, 1.0
+    for _ in range(28):
+        mid = 0.5 * (lo + hi)
+        if _axis_feasible(mixed(mid), margin):
+            hi = mid
+        else:
+            lo = mid
+    return mixed(hi)
+
+
+def box_sides_from_axis_moments(
+    moments: np.ndarray,
+    fallback_moments: np.ndarray | None = None,
+) -> np.ndarray:
+    """Стороны бокса в фиксированных осях B (порядок осей сохраняется).
+
+    moments — диагональные моменты I_xx, I_yy, I_zz в любом масштабе;
+    стороны нормированы на единичный объём и ориентированы вдоль B.
+    """
+    fallback = (
+        None if fallback_moments is None
+        else np.asarray(fallback_moments, float)
+    )
+    projected = _project_axis_moments(moments, fallback)
+    return _sides_from_projected(projected)
 
 
 def track_inertia_shape(
@@ -264,8 +371,10 @@ def track_inertia_shape(
         raise ValueError("t and omega shapes are invalid")
     if len(t) < MIN_WINDOW_SAMPLES:
         raise ValueError("at least 8 samples are required for inertia tracking")
-    if prior_weight < 0:
-        raise ValueError("prior_weight must be non-negative")
+    if not np.isfinite(window_s) or window_s <= 0.0:
+        raise ValueError("window_s must be positive and finite")
+    if not np.isfinite(prior_weight) or prior_weight < 0:
+        raise ValueError("prior_weight must be finite and non-negative")
     reference = np.asarray(reference_inertia, float)
     if reference.shape != (3, 3):
         raise ValueError("reference_inertia must be (3, 3)")
@@ -284,27 +393,20 @@ def track_inertia_shape(
     n = len(t)
     width = min(n, max(MIN_WINDOW_SAMPLES, int(round(window_s / dt))))
     cum_outer, cum_cols = _cumulative_columns(t, omega)
-    reference_principal = principal(reference)
-    ref_moments = reference_principal.moments
-    if not _box_feasible(ref_moments):
-        # Некорректная ссылка (например, один короткий ранг-дефицитный полёт):
-        # регуляризуем к ближайшему допустимому положительному тензору.
-        ref_moments = _project_moments(ref_moments, None)
-        reference = (
-            reference_principal.axes * ref_moments
-        ) @ reference_principal.axes.T
-        reference /= max(float(np.trace(reference)), 1e-30)
-    ref_sides = box_sides_from_ratios(ref_moments)
-    ref_ratios = ref_moments / max(float(ref_moments[-1]), 1e-30)
+    # Бокс живёт в фиксированных осях B (S0): используем диагональ
+    # тензора в B, а не его собственные векторы.
+    ref_axis = np.diag(reference).copy()
+    ref_projected = _project_axis_moments(ref_axis, ref_axis)
+    ref_sides = _sides_from_projected(ref_projected)
+    ref_ratios = ref_projected / max(float(ref_projected.max()), 1e-30)
 
     c_ref = to_components(reference)
     ratios = np.tile(ref_ratios, (n, 1))
     sides = np.tile(ref_sides, (n, 1))
-    axes = np.tile(reference_principal.axes, (n, 1, 1))
+    axes = np.tile(np.eye(3), (n, 1, 1))
     valid = np.zeros(n, dtype=bool)
     residual = np.ones(n)
     condition = np.zeros(n)
-    previous_axes = None
     identity = np.eye(6)
 
     for k in range(n):
@@ -333,15 +435,13 @@ def track_inertia_shape(
             continue
         inertia /= inertia_trace
         components /= inertia_trace
-        decomposed = principal(inertia)
-        local_moments = decomposed.moments
-        projected = _project_moments(local_moments, ref_moments)
-        if float(projected[-1]) <= 0.0:
+        axis_moments = np.diag(inertia)
+        projected = _project_axis_moments(axis_moments, ref_axis)
+        if not np.all(np.isfinite(projected)) or np.any(projected <= 0.0):
             continue
-        ratios[k] = projected / projected[-1]
+        ratios[k] = projected / max(float(projected.max()), 1e-30)
         sides[k] = _sides_from_projected(projected)
-        axes[k] = _align_axes(decomposed.axes, previous_axes)
-        previous_axes = axes[k]
+        axes[k] = np.eye(3)
         valid[k] = True
         residual[k] = np.sqrt(
             max(float(components @ cov @ components), 0.0) / trace_cov,

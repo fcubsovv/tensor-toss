@@ -22,12 +22,15 @@ from body import (
     SensorArray,
     apply_acc_calibration,
     detect_flights,
+    integrate_motion,
     jsonable,
     load_host_csv,
     prepare_motion,
     track_flight_inertia,
+    track_inertia_shape,
     trajectory_window,
 )
+from body.core.constants import STANDARD_GRAVITY
 from body.identification.tracking import (
     DEFAULT_PRIOR_WEIGHT,
     DEFAULT_WINDOW_S,
@@ -44,6 +47,11 @@ REPLAY_QUAT_DECIMALS = 6
 REPLAY_OMEGA_DECIMALS = 4
 REPLAY_SIDE_DECIMALS = 4
 REPLAY_RATIO_DECIMALS = 4
+# Фоновая дорожка всей записи: ~40 Гц достаточно для плавной анимации
+# промежутков между точными окнами и не раздувает самодостаточный HTML.
+TIMELINE_FPS = 40.0
+MAX_TIMELINE_FRAMES = 1200
+TIMELINE_TRACK_RATE_HZ = 100.0
 
 
 def _load_passport(path: str | Path | None) -> dict[str, Any] | None:
@@ -241,6 +249,526 @@ def _replay_frames(calibrated_flight, motion, body, gyro_bias, traj, track) -> d
     }
 
 
+def _quat_from_matrix(matrix: np.ndarray) -> np.ndarray:
+    q = Rotation.from_matrix(matrix).as_quat()
+    return np.array([q[3], q[0], q[1], q[2]], float)
+
+
+def _matrix_from_quat(quat) -> np.ndarray:
+    w, x, y, z = (float(v) for v in quat)
+    return Rotation.from_quat([x, y, z, w]).as_matrix()
+
+
+def _slerp_quaternion(a, b, u: float) -> np.ndarray:
+    qa = np.asarray(a, float)
+    qb = np.asarray(b, float)
+    dot = float(np.dot(qa, qb))
+    if dot < 0.0:
+        qb = -qb
+        dot = -dot
+    dot = min(1.0, max(-1.0, dot))
+    if dot > 0.9995:
+        q = qa + u * (qb - qa)
+        return q / max(float(np.linalg.norm(q)), 1e-30)
+    theta = math.acos(dot)
+    s = math.sin(theta)
+    wa = math.sin((1.0 - u) * theta) / s
+    wb = math.sin(u * theta) / s
+    return wa * qa + wb * qb
+
+
+def _proper_rotation(matrix: np.ndarray) -> np.ndarray:
+    """Ортогональная матрица с det=+1; при отражении меняет знак 3-й оси."""
+    m = np.asarray(matrix, float).copy()
+    if np.linalg.det(m) < 0.0:
+        m[:, 2] *= -1.0
+    return m
+
+
+def _nearest_indices(grid: np.ndarray, values: np.ndarray) -> np.ndarray:
+    grid = np.asarray(grid, float)
+    values = np.asarray(values, float)
+    if len(grid) == 1:
+        return np.zeros(len(values), dtype=int)
+    pos = np.searchsorted(grid, values)
+    lo = np.clip(pos - 1, 0, len(grid) - 1)
+    hi = np.clip(pos, 0, len(grid) - 1)
+    choose_lo = np.abs(values - grid[lo]) <= np.abs(values - grid[hi])
+    return np.where(choose_lo, lo, hi).astype(int)
+
+
+def _interp_window_frame(frames: dict, t_rel: float) -> dict:
+    """Интерполировать сохранённые точные кадры окна в момент t_rel."""
+    ts = frames["t"]
+    if t_rel <= ts[0] or len(ts) == 1:
+        return {key: frames[key][0] for key in (
+            "q", "omega", "position", "box_q",
+            "box_sides", "ratios", "residual",
+        )}
+    if t_rel >= ts[-1]:
+        return {key: frames[key][-1] for key in (
+            "q", "omega", "position", "box_q",
+            "box_sides", "ratios", "residual",
+        )}
+    hi = int(np.searchsorted(ts, t_rel, "left"))
+    if hi <= 0:
+        hi = 1
+    if hi >= len(ts):
+        hi = len(ts) - 1
+    lo = hi - 1
+    u = float((t_rel - ts[lo]) / max(ts[hi] - ts[lo], 1e-12))
+    return {
+        "q": _slerp_quaternion(frames["q"][lo], frames["q"][hi], u),
+        "omega": (np.asarray(frames["omega"][lo], float) * (1.0 - u)
+                  + np.asarray(frames["omega"][hi], float) * u),
+        "position": (np.asarray(frames["position"][lo], float) * (1.0 - u)
+                     + np.asarray(frames["position"][hi], float) * u),
+        "box_q": _slerp_quaternion(
+            frames["box_q"][lo], frames["box_q"][hi], u,
+        ),
+        "box_sides": (np.asarray(frames["box_sides"][lo], float) * (1.0 - u)
+                      + np.asarray(frames["box_sides"][hi], float) * u),
+        "ratios": (np.asarray(frames["ratios"][lo], float) * (1.0 - u)
+                   + np.asarray(frames["ratios"][hi], float) * u),
+        "residual": float(frames["residual"][lo]) * (1.0 - u)
+                    + float(frames["residual"][hi]) * u,
+    }
+
+
+def _timeline_times(
+    t_min: float,
+    t_max: float,
+    windows: list[dict[str, Any]],
+) -> np.ndarray:
+    boundaries = {float(t_min), float(t_max)}
+    for w in windows:
+        boundaries.add(float(w["start_s"]))
+        boundaries.add(float(w["end_s"]))
+    boundaries_arr = np.asarray(sorted(boundaries), float)
+    duration = float(t_max - t_min)
+    if duration <= 0.0:
+        return boundaries_arr
+    base_count = max(2, int(math.ceil(duration * TIMELINE_FPS)) + 1)
+    capacity = max(2, MAX_TIMELINE_FRAMES - len(boundaries_arr))
+    base_count = min(base_count, capacity)
+    grid = np.linspace(t_min, t_max, base_count)
+    return np.unique(np.r_[grid, boundaries_arr])
+
+
+def _background_inertia_track(motion, body,
+                              track_window_s: float,
+                              prior_weight: float) -> dict:
+    """Грубая скользящая форма по всей записи (~100 Гц) для промежутков."""
+    t = np.asarray(motion.t, float)
+    n = len(t)
+    duration = float(t[-1] - t[0]) if n > 1 else 0.0
+    target = max(16, int(round(duration * TIMELINE_TRACK_RATE_HZ)) + 1)
+    if n > target:
+        keep = np.unique(
+            np.linspace(0, n - 1, target).round().astype(int),
+        )
+    else:
+        keep = np.arange(n)
+    track = track_inertia_shape(
+        t[keep],
+        motion.omega[keep],
+        body.inertia,
+        window_s=track_window_s,
+        prior_weight=prior_weight,
+    )
+    return {
+        "t": t[keep],
+        "axes": track.axes,
+        "box_sides": track.box_sides,
+        "ratios": track.ratios,
+        "residual": track.residual,
+    }
+
+
+def _build_timeline(
+    motion,
+    body,
+    report: dict,
+    replay_windows: list[dict],
+    *,
+    window_velocities: list[dict[str, list[float]]] | None = None,
+    track_window_s: float,
+    prior_weight: float,
+) -> dict:
+    """Полная дорожка записи: точные окна + приближённые промежутки.
+
+    Внутри найденных окон используются те же кадры/траектории, что и в
+    `replay.windows`; вне окон ориентация берётся из гироскопа с привязкой
+    к границам окон, положение — интегрирование акселерометра с граничными
+    условиями и удержанием на участках покоя. Траектории бросков в окнах от
+    этого не меняются.
+    """
+    t_min = float(report["source"]["t_start_s"])
+    t_max = float(report["source"]["t_end_s"])
+    windows = report["windows"]
+    frames = replay_windows
+    velocities = window_velocities or [{} for _ in windows]
+    rest_spans = [
+        (float(a), float(b))
+        for a, b in report["processing"].get("rest_windows_s", [])
+    ]
+    times = _timeline_times(t_min, t_max, windows)
+    bg = _background_inertia_track(
+        motion, body, track_window_s, prior_weight,
+    )
+    motion_t = np.asarray(motion.t, float)
+    bg_t = np.asarray(bg["t"], float)
+    idx_m_all = _nearest_indices(motion_t, times)
+    idx_b_all = _nearest_indices(bg_t, times)
+
+    def _motion_index(t: float) -> int:
+        return int(_nearest_indices(motion_t, np.array([t]))[0])
+
+    def _bg_index(t: float) -> int:
+        return int(_nearest_indices(bg_t, np.array([t]))[0])
+
+    def _base_box_matrix(orientation: np.ndarray, idx_b: int) -> np.ndarray:
+        return _proper_rotation(orientation @ bg["axes"][idx_b])
+
+    gap_cache: dict[tuple[int | None, int | None], dict] = {}
+
+    def _gap_context(
+        prev_idx: int | None,
+        next_idx: int | None,
+    ) -> dict:
+        key = (prev_idx, next_idx)
+        if key in gap_cache:
+            return gap_cache[key]
+        a = (float(windows[prev_idx]["end_s"])
+             if prev_idx is not None else t_min)
+        b = (float(windows[next_idx]["start_s"])
+             if next_idx is not None else t_max)
+
+        def _boundary(wi: int, at_end: bool):
+            fr = frames[wi]
+            k = -1 if at_end else 0
+            t_b = float(windows[wi]["end_s" if at_end else "start_s"])
+            im = _motion_index(t_b)
+            ib = _bg_index(t_b)
+            base_o = np.asarray(motion.orientation[im], float)
+            exact_o = _matrix_from_quat(fr["q"][k])
+            g_o = exact_o @ base_o.T
+            base_box = _base_box_matrix(base_o, ib)
+            exact_box = _matrix_from_quat(fr["box_q"][k])
+            g_box = exact_box @ base_box.T
+            pos = np.asarray(fr["position"][k], float)
+            return g_o, g_box, pos
+
+        start = _boundary(prev_idx, True) if prev_idx is not None else None
+        end = _boundary(next_idx, False) if next_idx is not None else None
+        if start is not None and end is not None:
+            g_o0, g_b0, pos_a = start
+            g_o1, g_b1, pos_b = end
+            rv_o = Rotation.from_matrix(g_o1 @ g_o0.T).as_rotvec()
+            rv_b = Rotation.from_matrix(g_b1 @ g_b0.T).as_rotvec()
+        elif start is not None:
+            g_o0, g_b0, pos_a = start
+            pos_b = pos_a
+            rv_o = None
+            rv_b = None
+        elif end is not None:
+            g_o0, g_b0, pos_b = end
+            pos_a = pos_b
+            rv_o = None
+            rv_b = None
+        else:
+            g_o0 = np.eye(3)
+            g_b0 = np.eye(3)
+            rv_o = None
+            rv_b = None
+            pos_a = np.zeros(3)
+            pos_b = np.zeros(3)
+        ctx = {
+            "a": a, "b": b,
+            "pos_a": pos_a, "pos_b": pos_b,
+            "g_o0": g_o0, "g_b0": g_b0,
+            "rv_o": rv_o, "rv_b": rv_b,
+        }
+        gap_cache[key] = ctx
+        return ctx
+
+    def _correction(g0: np.ndarray, rotvec, s: float) -> np.ndarray:
+        if rotvec is None or s <= 0.0:
+            return g0
+        if s >= 1.0:
+            return Rotation.from_rotvec(rotvec).as_matrix() @ g0
+        return Rotation.from_rotvec(s * rotvec).as_matrix() @ g0
+
+    def _window_at(t: float) -> int:
+        for wi in range(len(windows)):
+            if (float(windows[wi]["start_s"]) - 1e-9 <= t
+                    <= float(windows[wi]["end_s"]) + 1e-9):
+                return wi
+        return -1
+
+    def _gap_neighbors(t: float) -> tuple[int | None, int | None]:
+        prev_idx = None
+        next_idx = None
+        for wi in range(len(windows)):
+            end_s = float(windows[wi]["end_s"])
+            start_s = float(windows[wi]["start_s"])
+            if end_s < t - 1e-9:
+                if prev_idx is None or end_s > float(
+                    windows[prev_idx]["end_s"]
+                ):
+                    prev_idx = wi
+            if start_s > t + 1e-9:
+                if next_idx is None or start_s < float(
+                    windows[next_idx]["start_s"]
+                ):
+                    next_idx = wi
+        return prev_idx, next_idx
+
+    def _gap_orientation_matrices(
+        ctx: dict,
+        t_values: np.ndarray,
+        idx_values: np.ndarray,
+    ) -> np.ndarray:
+        base = np.asarray(motion.orientation[idx_values], float)
+        t_arr = np.atleast_1d(np.asarray(t_values, float))
+        span = ctx["b"] - ctx["a"]
+        if span <= 0.0:
+            s_arr = np.zeros(len(t_arr))
+        else:
+            s_arr = np.clip((t_arr - ctx["a"]) / span, 0.0, 1.0)
+        if ctx["rv_o"] is None:
+            return np.einsum("ij,njk->nik", ctx["g_o0"], base)
+        rots = Rotation.from_rotvec(
+            s_arr[:, None] * np.asarray(ctx["rv_o"], float)[None, :],
+        ).as_matrix()
+        correction = np.einsum(
+            "nij,jk->nik", rots, np.asarray(ctx["g_o0"], float),
+        )
+        return np.einsum("nij,njk->nik", correction, base)
+
+    def _gap_world_acc(
+        ctx: dict,
+        t_values: np.ndarray,
+        idx_values: np.ndarray,
+    ) -> np.ndarray:
+        orientation = _gap_orientation_matrices(ctx, t_values, idx_values)
+        a_ext = np.asarray(motion.a_ext[idx_values], float)
+        world_acc = np.einsum("nij,nj->ni", orientation, a_ext)
+        world_acc[:, 2] -= STANDARD_GRAVITY
+        return world_acc
+
+    gap_traj_cache: dict[tuple[int | None, int | None], dict] = {}
+
+    def _gap_trajectory(
+        prev_idx: int | None,
+        next_idx: int | None,
+    ) -> dict:
+        key = (prev_idx, next_idx)
+        if key in gap_traj_cache:
+            return gap_traj_cache[key]
+        ctx = _gap_context(prev_idx, next_idx)
+        a, b = ctx["a"], ctx["b"]
+        i0 = int(np.searchsorted(motion_t, a - 1e-9, "left"))
+        i1 = int(np.searchsorted(motion_t, b + 1e-9, "right")) - 1
+        if i1 <= i0:
+            p0 = np.asarray(ctx.get("pos_a", np.zeros(3)), float)
+            p1 = np.asarray(ctx.get("pos_b", p0), float)
+            data = {
+                "t": np.array([a, b], float),
+                "position": np.vstack([p0, p1]),
+            }
+            gap_traj_cache[key] = data
+            return data
+        idx = np.arange(i0, i1 + 1)
+        tt = motion_t[idx].copy()
+        position = np.zeros((len(tt), 3))
+
+        if prev_idx is not None and next_idx is not None:
+            acc = _gap_world_acc(ctx, tt, idx)
+            position, _ = integrate_motion(
+                tt,
+                acc,
+                start_position=np.asarray(ctx["pos_a"], float),
+                start_velocity=np.asarray(
+                    velocities[prev_idx]["end"], float,
+                ),
+                end_position=np.asarray(ctx["pos_b"], float),
+                end_velocity=np.asarray(
+                    velocities[next_idx]["start"], float,
+                ),
+            )
+        elif next_idx is not None:
+            # До первого броска: интегрируем назад от старта окна, а
+            # последний найденный покой перед броском считаем неподвижным.
+            inside = [
+                span for span in rest_spans
+                if span[0] >= a - 1e-5 and span[1] <= b + 1e-5
+            ]
+            active_start = inside[-1][1] if inside else a
+            active_start = min(max(active_start, a), b)
+            active = tt >= active_start - 1e-9
+            if active.any():
+                tt_act = tt[active]
+                if len(tt_act) < 2:
+                    pos_act = np.tile(
+                        np.asarray(ctx["pos_b"], float), (len(tt_act), 1),
+                    )
+                else:
+                    acc = _gap_world_acc(ctx, tt_act, idx[active])
+                    t_rev = tt_act[-1] - tt_act[::-1]
+                    acc_rev = acc[::-1]
+                    pos_rev, _ = integrate_motion(
+                        t_rev,
+                        acc_rev,
+                        start_position=np.asarray(ctx["pos_b"], float),
+                        start_velocity=-np.asarray(
+                            velocities[next_idx]["start"], float,
+                        ),
+                        end_velocity=np.zeros(3),
+                    )
+                    pos_act = pos_rev[::-1]
+                position[active] = pos_act
+                if (~active).any():
+                    position[~active] = pos_act[0]
+            else:
+                position[:] = np.asarray(ctx["pos_b"], float)
+        elif prev_idx is not None:
+            # После последнего броска: интегрируем вперёд до первого
+            # найденного покоя и дальше удерживаем положение.
+            inside = [
+                span for span in rest_spans
+                if span[0] >= a - 1e-5 and span[1] <= b + 1e-5
+            ]
+            rest_start = inside[0][0] if inside else b
+            rest_start = min(max(rest_start, a), b)
+            active = tt <= rest_start + 1e-9
+            if active.any():
+                tt_act = tt[active]
+                if len(tt_act) < 2:
+                    pos_act = np.tile(
+                        np.asarray(ctx["pos_a"], float), (len(tt_act), 1),
+                    )
+                else:
+                    acc = _gap_world_acc(ctx, tt_act, idx[active])
+                    pos_act, _ = integrate_motion(
+                        tt_act,
+                        acc,
+                        start_position=np.asarray(ctx["pos_a"], float),
+                        start_velocity=np.asarray(
+                            velocities[prev_idx]["end"], float,
+                        ),
+                        end_velocity=np.zeros(3),
+                    )
+                position[active] = pos_act
+                if (~active).any():
+                    position[~active] = pos_act[-1]
+            else:
+                position[:] = np.asarray(ctx["pos_a"], float)
+        data = {"t": tt, "position": position}
+        gap_traj_cache[key] = data
+        return data
+
+    def _gap_position_at(
+        prev_idx: int | None,
+        next_idx: int | None,
+        t: float,
+    ) -> np.ndarray:
+        data = _gap_trajectory(prev_idx, next_idx)
+        tt = data["t"]
+        pos = data["position"]
+        if len(tt) == 1 or t <= tt[0]:
+            return np.asarray(pos[0], float).copy()
+        if t >= tt[-1]:
+            return np.asarray(pos[-1], float).copy()
+        return np.array(
+            [float(np.interp(t, tt, pos[:, j])) for j in range(3)],
+            float,
+        )
+
+    out = {
+        "q": [], "omega": [], "position": [], "box_q": [],
+        "box_sides": [], "ratios": [], "residual": [],
+        "window_index": [],
+    }
+    for k, t in enumerate(times):
+        wi = _window_at(float(t))
+        if wi >= 0:
+            fr = _interp_window_frame(
+                frames[wi], float(t) - float(windows[wi]["start_s"]),
+            )
+            out["q"].append(np.asarray(fr["q"], float))
+            out["omega"].append(np.asarray(fr["omega"], float))
+            out["position"].append(np.asarray(fr["position"], float))
+            out["box_q"].append(np.asarray(fr["box_q"], float))
+            out["box_sides"].append(np.asarray(fr["box_sides"], float))
+            out["ratios"].append(np.asarray(fr["ratios"], float))
+            out["residual"].append(float(fr["residual"]))
+            out["window_index"].append(int(wi))
+            continue
+
+        prev_idx, next_idx = _gap_neighbors(float(t))
+        ctx = _gap_context(prev_idx, next_idx)
+        span = ctx["b"] - ctx["a"]
+        s = 0.0 if span <= 0.0 else float(
+            np.clip((float(t) - ctx["a"]) / span, 0.0, 1.0)
+        )
+        base_o = np.asarray(motion.orientation[idx_m_all[k]], float)
+        g_o = _correction(ctx["g_o0"], ctx["rv_o"], s)
+        rotation = g_o @ base_o
+        out["q"].append(_quat_from_matrix(rotation))
+        out["omega"].append(np.asarray(motion.omega[idx_m_all[k]], float))
+
+        pos = _gap_position_at(prev_idx, next_idx, float(t))
+        out["position"].append(pos)
+
+        base_box = _base_box_matrix(
+            base_o, int(idx_b_all[k]),
+        )
+        g_b = _correction(ctx["g_b0"], ctx["rv_b"], s)
+        out["box_q"].append(_quat_from_matrix(g_b @ base_box))
+        out["box_sides"].append(
+            np.asarray(bg["box_sides"][idx_b_all[k]], float),
+        )
+        out["ratios"].append(
+            np.asarray(bg["ratios"][idx_b_all[k]], float),
+        )
+        out["residual"].append(float(bg["residual"][idx_b_all[k]]))
+        out["window_index"].append(-1)
+
+    q_arr = _quat_hemisphere(np.asarray(out["q"], float))
+    box_q_arr = _quat_hemisphere(np.asarray(out["box_q"], float))
+    return {
+        "t_start_s": t_min,
+        "t_end_s": t_max,
+        "fps": float(TIMELINE_FPS),
+        "max_frames": int(MAX_TIMELINE_FRAMES),
+        "t": [round(float(x), REPLAY_TIME_DECIMALS) for x in times],
+        "q": [
+            [round(float(x), REPLAY_QUAT_DECIMALS) for x in row]
+            for row in q_arr
+        ],
+        "omega": _round_list(np.asarray(out["omega"]), REPLAY_OMEGA_DECIMALS),
+        "position": _round_list(
+            np.asarray(out["position"]), REPLAY_POSITION_DECIMALS,
+        ),
+        "box_q": [
+            [round(float(x), REPLAY_QUAT_DECIMALS) for x in row]
+            for row in box_q_arr
+        ],
+        "box_sides": _round_list(
+            np.asarray(out["box_sides"]), REPLAY_SIDE_DECIMALS,
+        ),
+        "ratios": _round_list(
+            np.asarray(out["ratios"]), REPLAY_RATIO_DECIMALS,
+        ),
+        "residual": [
+            round(float(x), REPLAY_RATIO_DECIMALS)
+            for x in out["residual"]
+        ],
+        "window_index": [int(x) for x in out["window_index"]],
+    }
+
+
 def _anchor_note(anchor_kind: str) -> str:
     if anchor_kind == "none":
         return (
@@ -259,6 +787,10 @@ def build_replay_report(
     prior_weight: float = DEFAULT_PRIOR_WEIGHT,
 ) -> tuple[dict, dict]:
     """Авторазбор CSV и подготовка отчёта + кадров 3D-реплея."""
+    if not math.isfinite(track_window_s) or track_window_s <= 0.0:
+        raise ValueError("track_window_s must be positive and finite")
+    if not math.isfinite(prior_weight) or prior_weight < 0.0:
+        raise ValueError("prior_weight must be finite and non-negative")
     csv_path = Path(csv_path)
     digest = hashlib.sha256(csv_path.read_bytes()).hexdigest()
     profile = _load_passport(passport_path)
@@ -286,6 +818,7 @@ def build_replay_report(
     )
     windows: list[dict[str, Any]] = []
     replay_windows: list[dict[str, Any]] = []
+    window_velocities: list[dict[str, list[float]]] = []
     previous_end: float | None = None
 
     for index, detected_window in enumerate(detected.windows):
@@ -351,6 +884,10 @@ def build_replay_report(
             "moment_ratios_median": [float(x) for x in median_ratios],
         })
         replay_windows.append(frames)
+        window_velocities.append({
+            "start": [float(x) for x in traj.velocity[0]],
+            "end": [float(x) for x in traj.velocity[-1]],
+        })
         previous_end = detected_window.end_s
 
     if profile is not None and profile["acc_applied"]:
@@ -381,6 +918,8 @@ def build_replay_report(
 
     limitations = [
         "Свободный полёт даёт только форму I/tr(I): пропорциональный бокс "
+        "ориентирован по фиксированным осям B (S0), строится по диагонали "
+        "I_xx, I_yy, I_zz в B (внедиагональные компоненты не отображаются), "
         "нормирован на единичный объём и не является абсолютными габаритами.",
         "Траектория — интеграл собственного ускорения от последнего покоя "
         "или квазипокоя с v=0; при anchor_kind='none' начальная скорость "
@@ -389,6 +928,10 @@ def build_replay_report(
         "к внешним осям/магнитометру.",
         "Скользящая форма окна регуляризована к общему тензору; окна вне "
         "фита показаны, но не влияют на общий фит.",
+        "Вне найденных окон полёта анимация показывает приближённую позу "
+        "тела и бокса (гироскоп + интегрирование акселерометра с привязкой "
+        "к границам окон и удержанием в покое); траектории бросков в окнах "
+        "от этого не меняются.",
         str(acc_calibration["note"]),
     ]
     if profile is not None and profile.get("name"):
@@ -445,6 +988,15 @@ def build_replay_report(
         "limitations": limitations,
     }
     report = jsonable(report)
+    timeline = _build_timeline(
+        motion,
+        body,
+        report,
+        replay_windows,
+        window_velocities=window_velocities,
+        track_window_s=track_window_s,
+        prior_weight=prior_weight,
+    )
     payload = jsonable({
         "report": report,
         "replay": {
@@ -455,6 +1007,7 @@ def build_replay_report(
                 else DEFAULT_BOX_MEAN_M
             ),
             "windows": replay_windows,
+            "timeline": timeline,
         },
     })
     return report, payload
@@ -485,6 +1038,9 @@ def format_replay_report_markdown(report: dict) -> str:
             if cal["applied"] else str(cal["note"])
         ),
         f"- геометрия датчиков: {processing['geometry_source']}",
+        f"- окно скользящей формы I(t): "
+        f"{processing['inertia_tracking']['window_s']:.3f} с "
+        f"(регуляризация {processing['inertia_tracking']['prior_weight']:g})",
         f"- автопоиск: найдено окон {len(report['windows'])}, "
         f"в фите {len(fit['included_labels'])}; "
         f"detector={processing['detection'].get('detector')}",
@@ -529,9 +1085,13 @@ def format_replay_report_markdown(report: dict) -> str:
         "",
         "## 3D-просмотр",
         "",
-        "Откройте `viewer.html`: окно выбирается на шкале или в списке; "
-        "камера автоматически охватывает траекторию, бокс меняет пропорции "
-        "по скользящей форме I(t), датчики и векторы вращаются вместе с телом.",
+        "Откройте `viewer.html`: анимация проигрывает всю запись по шкале "
+        "времени; найденные окна бросков выделены на шкале и в списке, внутри "
+        "окон используются точные траектория и скользящая форма I(t), а вне "
+        "окон тело и бокс дорисовываются приближённо. Бокс ориентирован по "
+        "фиксированным осям B (датчика S0) и вращается вместе с корпусами "
+        "датчиков. Камера автоматически охватывает все траектории, датчики и "
+        "векторы вращаются вместе с телом.",
         "",
         "## Ограничения",
         "",
@@ -552,10 +1112,15 @@ def write_replay_report(
     out_dir: str | Path,
     *,
     passport_path: str | Path | None = None,
+    track_window_s: float = DEFAULT_WINDOW_S,
+    prior_weight: float = DEFAULT_PRIOR_WEIGHT,
 ) -> tuple[dict, dict[str, Path]]:
     """Построить автореплей и сохранить `replay.json`, `report.md`, `viewer.html`."""
     report, payload = build_replay_report(
-        csv_path, passport_path=passport_path,
+        csv_path,
+        passport_path=passport_path,
+        track_window_s=track_window_s,
+        prior_weight=prior_weight,
     )
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)

@@ -20,6 +20,7 @@ from body import (
     PendulumAxis,
     PendulumRecord,
     SensorArray,
+    box_sides_from_axis_moments,
     box_sides_from_ratios,
     build_report,
     detect_flights,
@@ -28,6 +29,7 @@ from body import (
     fit_flights,
     fit_oscillation,
     format_markdown,
+    integrate_motion,
     load_host_csv,
     pendulum_scale,
     physical_pendulum,
@@ -642,12 +644,44 @@ def test_auto_detect_track_trajectory():
     assert np.allclose(
         np.prod(track.box_sides, axis=1), 1.0, atol=1e-6,
     )
-    expected_sides = box_sides_from_ratios(fit.body.principal().moments)
+    expected_sides = box_sides_from_axis_moments(np.diag(fit.body.inertia))
     assert np.allclose(
         np.median(track.box_sides, axis=0), expected_sides, atol=0.03,
     )
-    assert np.all(np.diff(track.ratios[:, -1]) == 0.0)
+    assert np.allclose(track.axes, np.eye(3))
+    assert np.allclose(track.ratios.max(axis=1), 1.0)
     assert np.all(track.residual < 0.02)
+    ordered = box_sides_from_axis_moments(
+        np.array([0.30, 0.45, 0.25]),
+    )
+    assert np.allclose(np.prod(ordered), 1.0)
+    assert ordered[2] > ordered[0] > ordered[1]
+
+    # Окно скользящей формы настраивается и проверяется.
+    from body.identification.tracking import DEFAULT_WINDOW_S
+    assert 0.0 < DEFAULT_WINDOW_S < 0.3
+    track_small = track_flight_inertia(
+        flight.between(window.start_s, window.end_s),
+        fit.body,
+        detected.gyro_bias,
+        window_s=0.12,
+    )
+    assert track_small.valid.all()
+    assert np.allclose(
+        np.prod(track_small.box_sides, axis=1), 1.0, atol=1e-6,
+    )
+    for bad_window in (0.0, -0.1, float("inf"), float("nan")):
+        try:
+            track_flight_inertia(
+                flight.between(window.start_s, window.end_s),
+                fit.body,
+                detected.gyro_bias,
+                window_s=bad_window,
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid inertia window must fail")
 
     # Некорректные моменты проецируются в допустимый бокс единичного объёма.
     fallback = np.array([0.46, 0.75, 1.0])
@@ -669,11 +703,72 @@ def test_auto_detect_track_trajectory():
     )
 
 
+def test_integrate_motion():
+    t = np.linspace(0.0, 1.2, 121)
+    acc = np.array([0.4, -0.8, 1.5])
+    a = np.tile(acc, (len(t), 1))
+    p0 = np.array([0.1, -0.2, 0.3])
+    v0 = np.array([0.5, 0.0, -1.0])
+    pos, vel = integrate_motion(
+        t, a, start_position=p0, start_velocity=v0,
+    )
+    expected = (
+        p0 + v0 * t[:, None]
+        + 0.5 * acc * (t ** 2)[:, None]
+    )
+    assert np.allclose(pos, expected, atol=1e-10)
+    assert np.allclose(vel, v0 + t[:, None] * acc, atol=1e-10)
+
+    p1 = np.array([0.0, 0.4, -0.2])
+    v1 = np.array([-0.3, 0.2, 0.7])
+    pos_c, vel_c = integrate_motion(
+        t, a,
+        start_position=p0, start_velocity=v0,
+        end_position=p1, end_velocity=v1,
+    )
+    assert np.allclose(pos_c[0], p0) and np.allclose(vel_c[0], v0)
+    assert np.allclose(pos_c[-1], p1, atol=1e-9)
+    assert np.allclose(vel_c[-1], v1, atol=1e-9)
+
+    pos_back, vel_back = integrate_motion(
+        t, a, end_position=p1, end_velocity=v1,
+    )
+    t_rel = t - t[-1]
+    assert np.allclose(
+        pos_back,
+        p1 + v1 * t_rel[:, None] + 0.5 * acc * (t_rel ** 2)[:, None],
+        atol=1e-9,
+    )
+    assert np.allclose(
+        vel_back, v1 + t_rel[:, None] * acc, atol=1e-9,
+    )
+
+    pos_stop, vel_stop = integrate_motion(
+        t, a,
+        start_position=p0, start_velocity=v0,
+        end_velocity=np.zeros(3),
+    )
+    assert np.allclose(pos_stop[0], p0)
+    assert np.allclose(vel_stop[0], v0)
+    assert np.allclose(vel_stop[-1], 0.0, atol=1e-9)
+    for bad in (float("inf"), float("nan")):
+        try:
+            integrate_motion(
+                t, a, start_position=p0, start_velocity=v0,
+                end_velocity=np.array([bad, 0.0, 0.0]),
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("non-finite boundary state must fail")
+
+
 if __name__ == "__main__":
     tests = [test_tensor_algebra, test_flight_fit, test_scale_methods,
              test_csv_and_full_passport, test_segmentation,
              test_campaign_and_report, test_two_sensor_campaign_and_axis_frame,
-             test_host_csv_writer_roundtrip, test_auto_detect_track_trajectory]
+             test_host_csv_writer_roundtrip, test_auto_detect_track_trajectory,
+             test_integrate_motion]
     for test in tests:
         test()
         print("ok", test.__name__)

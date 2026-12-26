@@ -98,6 +98,7 @@ PYTHONPATH=host python3 -m tensor_toss [опции]
 | `--out-dir DIR` | — | каталог артефактов для `--analyze-windows` или `--replay` |
 | `--replay CSV` | — | авто-найти окна полёта в CSV, построить траекторию/бокс и `replay.json`/`report.md`/`viewer.html`, выйти |
 | `--passport JSON` | — | необязательный паспорт тела для `--replay`: калибровка acc, геометрия датчиков, имя и масштаб бокса |
+| `--inertia-window SECONDS` | `0.2` | окно скользящей аппроксимации отношений моментов инерции для `--replay` (положительное число секунд) |
 
 Если переданы `--odr`, `--acc-range` и т.п., host перед стартом потока
 отправляет `set …`; иначе используются настройки прошивки.
@@ -105,8 +106,8 @@ PYTHONPATH=host python3 -m tensor_toss [опции]
 `--analyze-windows`, `--replay` — взаимоисключающие команды: они не сочетаются
 с `--gui`, `--csv` и друг с другом (исключение — `--raw-out` только с
 `--flash-get`); для `--analyze-windows` обязательны `--windows-config` и
-`--out-dir`, для `--replay` обязателен `--out-dir`, а `--passport` допустим
-только с `--replay`.
+`--out-dir`, для `--replay` обязателен `--out-dir`, а `--passport` и
+`--inertia-window` допустимы только с `--replay`.
 `--flash-record` принимает опциональный аргумент `SECONDS` (`1..30`), без
 аргумента действует максимум `30` с.
 
@@ -276,10 +277,10 @@ sequenceDiagram
 
 ### Авто-реплей: `--replay`
 
-`--replay CSV --out-dir DIR [--passport JSON]` не требует размеченных окон:
-физика автопоиска и трекинга остаётся в `body/`, а `replay_report.py` только
-оркестрирует пайплайн и сохраняет `replay.json` (`vpv.replay.v1`),
-`report.md` и `viewer.html`.
+`--replay CSV --out-dir DIR [--passport JSON] [--inertia-window SECONDS]`
+не требует размеченных окон: физика автопоиска и трекинга остаётся в
+`body/`, а `replay_report.py` только оркестрирует пайплайн и сохраняет
+`replay.json` (`vpv.replay.v1`), `report.md` и `viewer.html`.
 
 - `detect_flights` (`body/experiment/windows.py`) находит опоры/покои по
   gyro и норме acc, сканирует качество формы, грубо оценивает $\rho_0$ по
@@ -293,14 +294,26 @@ sequenceDiagram
 - `track_flight_inertia` (`body/identification/tracking.py`) оценивает
   скользящую форму $I(t)/\operatorname{tr}I$ с регуляризацией к общему
   тензору и строит пропорциональный бокс единичного объёма
-  (`box_sides_from_ratios`).
+  (`box_sides_from_axis_moments`): бокс ориентирован по фиксированным осям
+  B (датчика S0) и вращается вместе с датчиками, стороны берутся из
+  диагональных компонент $I_{xx},I_{yy},I_{zz}$ в B (внедиагональные
+  компоненты в бокс не входят). Ширина окна по умолчанию 0.2 с, задаётся
+  `--inertia-window SECONDS` и записывается в
+  `processing.inertia_tracking.window_s`.
 - `--passport JSON` (схема `vpv.body_passport.v1`) применяет покомпонентную
   калибровку acc (`scale_s`, `bias_sensor_m_s2`), подставляет геометрию
   $p_i,C_i$ и масштаб бокса; без паспорта используются сырой acc и
   геометрия из самих окон.
-- Автоматический `viewer.html` показывает траекторию ЦМ, бокс с меняющимися
-  сторонами, корпуса S0/S1, вектор $\omega$, сетку мира, опору окна и
-  невязку формы; окна вне фита видны и помечены.
+- Автоматический `viewer.html` проигрывает всю шкалу записи: окна бросков
+  выделены на таймлайне и в списке, внутри окон рисуются точные траектория
+  ЦМ, бокс в осях B с меняющимися сторонами (вращается вместе с корпусами
+  датчиков, а не по собственным векторам $I$), корпуса S0/S1, вектор
+  $\omega$, сетка мира, опора окна и невязка формы; окна вне фита видны и
+  помечены. Вне
+  окон броска тело и бокс дорисовываются приближённо: ориентация по
+  гироскопу, движение ЦМ — интегрирование акселерометра с привязкой к
+  границам окон и удержанием на найденных участках покоя; на траектории
+  бросков в окнах это не влияет.
 
 ## GUI
 
@@ -645,7 +658,7 @@ PYTHONPATH=host:. python3 host/tests/test_host.py
 | `test_flash_link_commands` | `Link`: `save start/status/stop`, `failed`, `dropped/enqueued`, `remove` |
 | `test_flash_record_cli` | `--flash-record`: запись до авто-стопа, повторный запуск → `rec_002.bin`, Ctrl-C → `save stop`, `--flash-remove`, валидация флагов |
 | `test_window_report_export` | синтетические 2 окна → `passport.json`/`report.md`/`viewer.html`, `include=false`, валидация конфига и CLI |
-| `test_replay_report_export` | авто-реплей двух синтетических бросков → окна/траектория/скользящий бокс, `replay.json`/`report.md`/`viewer.html`, паспорт с калибровкой и геометрией, CLI `--replay` |
+| `test_replay_report_export` | авто-реплей двух синтетических бросков → окна/траектория/скользящий бокс, полная временная дорожка с приближёнными промежутками, `replay.json`/`report.md`/`viewer.html`, паспорт с калибровкой и геометрией, CLI `--replay`/`--inertia-window` |
 
 > [!WARNING]
 > Host пока не делает: 6-позиционную калибровку acc, оценку временных

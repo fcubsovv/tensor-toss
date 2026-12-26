@@ -48,6 +48,120 @@ class Trajectory:
     diagnostics: dict
 
 
+def integrate_motion(
+    t: np.ndarray,
+    world_acc: np.ndarray,
+    *,
+    start_position: np.ndarray | None = None,
+    start_velocity: np.ndarray | None = None,
+    end_position: np.ndarray | None = None,
+    end_velocity: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Интегрировать ускорение ЦМ в мировой системе методом трапеций.
+
+    Позиция/скорость на границах можно задать для приближённого участка
+    вне свободного полёта: известные граничные условия выполняются точно,
+    а измеренное ускорение сохраняется с гладкой полиномиальной поправкой
+    (линейной по времени). Если заданы только конечные позиция и скорость,
+    интегрирование выполняется назад по времени.
+    """
+    t = np.asarray(t, float)
+    acc = np.asarray(world_acc, float)
+    if t.ndim != 1 or len(t) < 2 or acc.shape != (len(t), 3):
+        raise ValueError("t and world_acc shapes are invalid")
+    if not (np.all(np.isfinite(t)) and np.all(np.isfinite(acc))):
+        raise ValueError("t and world_acc must be finite")
+    dt = np.diff(t)
+    if np.any(dt <= 0.0):
+        raise ValueError("t must be strictly increasing")
+    if (start_position is None) != (start_velocity is None):
+        # Позиция и скорость начала задаются вместе.
+        raise ValueError("start_position and start_velocity must be paired")
+
+    if start_position is None:
+        if end_position is None or end_velocity is None:
+            raise ValueError("need start pose or end pose")
+        t_rev = t[-1] - t[::-1]
+        pos_rev, vel_rev = integrate_motion(
+            t_rev,
+            acc[::-1],
+            start_position=np.asarray(end_position, float),
+            start_velocity=-np.asarray(end_velocity, float),
+            end_velocity=(
+                None if start_velocity is None
+                else -np.asarray(start_velocity, float)
+            ),
+        )
+        return pos_rev[::-1], -vel_rev[::-1]
+
+    p0 = np.asarray(start_position, float)
+    v0 = np.asarray(start_velocity, float)
+    if p0.shape != (3,) or v0.shape != (3,):
+        raise ValueError("boundary position/velocity must have shape (3,)")
+    if not (np.all(np.isfinite(p0)) and np.all(np.isfinite(v0))):
+        raise ValueError("boundary position/velocity must be finite")
+    if (end_position is None) != (end_velocity is None):
+        if end_position is not None:
+            raise ValueError("end_position requires end_velocity")
+
+    def raw_integrate(accel: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        position = np.zeros((len(t), 3))
+        velocity = np.zeros((len(t), 3))
+        position[0] = p0
+        velocity[0] = v0
+        for k in range(1, len(t)):
+            step = float(t[k] - t[k - 1])
+            velocity[k] = velocity[k - 1] + 0.5 * (
+                accel[k] + accel[k - 1]
+            ) * step
+            position[k] = position[k - 1] + 0.5 * (
+                velocity[k] + velocity[k - 1]
+            ) * step
+        return position, velocity
+
+    if end_position is None and end_velocity is None:
+        return raw_integrate(acc)
+
+    duration = float(t[-1] - t[0])
+    position_raw, velocity_raw = raw_integrate(acc)
+    if end_position is not None:
+        p1 = np.asarray(end_position, float)
+        v1 = np.asarray(end_velocity, float)
+        if p1.shape != (3,) or v1.shape != (3,):
+            raise ValueError("boundary position/velocity must have shape (3,)")
+        if not (np.all(np.isfinite(p1)) and np.all(np.isfinite(v1))):
+            raise ValueError("boundary position/velocity must be finite")
+        dp = p1 - position_raw[-1]
+        dv = v1 - velocity_raw[-1]
+        tau = t - t[0]
+        coeff_b = 6.0 * dv / duration ** 2 - 12.0 * dp / duration ** 3
+        coeff_a = -2.0 * dv / duration + 6.0 * dp / duration ** 2
+        position = position_raw + (
+            0.5 * tau[:, None] ** 2 * coeff_a[None, :]
+            + (tau[:, None] ** 3 / 6.0) * coeff_b[None, :]
+        )
+        velocity = velocity_raw + (
+            tau[:, None] * coeff_a[None, :]
+            + 0.5 * tau[:, None] ** 2 * coeff_b[None, :]
+        )
+        return position, velocity
+
+    if end_velocity is not None:
+        v1 = np.asarray(end_velocity, float)
+        if v1.shape != (3,):
+            raise ValueError("end_velocity must have shape (3,)")
+        if not np.all(np.isfinite(v1)):
+            raise ValueError("end_velocity must be finite")
+        dv = v1 - velocity_raw[-1]
+        tau = t - t[0]
+        coeff_a = dv / duration
+        position = position_raw + 0.5 * tau[:, None] ** 2 * coeff_a[None, :]
+        velocity = velocity_raw + tau[:, None] * coeff_a[None, :]
+        return position, velocity
+
+    return position_raw, velocity_raw
+
+
 def body_kinematics(
     flight: Flight,
     body,

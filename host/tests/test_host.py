@@ -1119,10 +1119,11 @@ def test_replay_report_export():
             assert np.isclose(
                 np.prod(window["box_sides_median"]), 1.0, atol=2e-3,
             )
-            assert abs(window["moment_ratios_median"][-1] - 1.0) < 1e-6
+            assert abs(max(window["moment_ratios_median"]) - 1.0) < 1e-6
 
         assert payload["replay"]["mode"] == "auto"
         assert payload["replay"]["box_scale_m"] == 0.12
+        assert report["processing"]["inertia_tracking"]["window_s"] == 0.2
         frames = payload["replay"]["windows"]
         assert len(frames) == 2
         for frame in frames:
@@ -1136,10 +1137,68 @@ def test_replay_report_export():
             q = np.asarray(frame["q"], float)
             assert np.all(np.isfinite(q))
             assert np.allclose(np.linalg.norm(q, axis=1), 1.0, atol=1e-5)
+            bq = np.asarray(frame["box_q"], float)
+            # Бокс вращается вместе с датчиками: box_q совпадает с q.
+            assert np.all(
+                np.abs(np.sum(q * bq, axis=1)) > 0.99999,
+            )
             assert np.all(np.isfinite(np.asarray(frame["position"], float)))
             sides = np.asarray(frame["box_sides"], float)
             assert np.all(sides > 0.0)
             assert np.allclose(np.prod(sides, axis=1), 1.0, atol=2e-3)
+
+        timeline = payload["replay"]["timeline"]
+        assert timeline["t_start_s"] == report["source"]["t_start_s"]
+        assert timeline["t_end_s"] == report["source"]["t_end_s"]
+        assert 0.0 < timeline["fps"] <= 60.0
+        nt = len(timeline["t"])
+        assert 2 < nt <= timeline["max_frames"]
+        assert abs(timeline["t"][0] - report["source"]["t_start_s"]) < 1e-4
+        assert abs(timeline["t"][-1] - report["source"]["t_end_s"]) < 1e-4
+        assert all(b > a for a, b in zip(timeline["t"], timeline["t"][1:]))
+        for key in ("q", "omega", "position", "box_q",
+                    "box_sides", "ratios", "residual", "window_index"):
+            assert len(timeline[key]) == nt
+        tq = np.asarray(timeline["q"], float)
+        assert np.allclose(np.linalg.norm(tq, axis=1), 1.0, atol=1e-5)
+        bq = np.asarray(timeline["box_q"], float)
+        assert np.allclose(np.linalg.norm(bq, axis=1), 1.0, atol=1e-5)
+        assert np.all(
+            np.abs(np.sum(tq * bq, axis=1)) > 0.9999,
+        )
+        assert np.all(np.isfinite(np.asarray(timeline["omega"], float)))
+        assert np.all(np.isfinite(np.asarray(timeline["position"], float)))
+        assert np.all(np.asarray(timeline["box_sides"], float) > 0.0)
+        indices = set(timeline["window_index"])
+        assert {-1, 0, 1}.issubset(indices)
+        t_arr = np.asarray(timeline["t"], float)
+        for wi, frame in enumerate(frames):
+            w = report["windows"][wi]
+            k = int(np.argmin(np.abs(t_arr - w["start_s"])))
+            assert abs(t_arr[k] - w["start_s"]) < 1e-3
+            assert timeline["window_index"][k] == wi
+            assert abs(float(np.dot(
+                timeline["q"][k], frame["q"][0],
+            ))) > 0.999
+            assert np.allclose(
+                timeline["position"][k], frame["position"][0], atol=2e-3,
+            )
+
+        # Меньшее/настраиваемое окно формы не меняет траектории бросков.
+        report_small, payload_small = build_replay_report(
+            csv_path, track_window_s=0.12,
+        )
+        assert report_small["processing"]["inertia_tracking"]["window_s"] == 0.12
+        for f0, f1 in zip(frames, payload_small["replay"]["windows"]):
+            for key in ("t", "q", "omega", "position"):
+                assert f0[key] == f1[key]
+        for bad_window in (0.0, -0.1, float("inf"), float("nan")):
+            try:
+                build_replay_report(csv_path, track_window_s=bad_window)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("invalid inertia window must fail")
 
         out = root / "auto"
         report2, paths = write_replay_report(csv_path, out)
@@ -1158,6 +1217,7 @@ def test_replay_report_export():
         assert embedded["report"] == report2
         assert embedded["replay"]["mode"] == "auto"
         assert len(embedded["replay"]["windows"]) == 2
+        assert len(embedded["replay"]["timeline"]["t"]) == nt
 
         # Паспорт подставляет acc-калибровку, геометрию и масштаб бокса.
         passport = root / "passport.json"
@@ -1208,9 +1268,30 @@ def test_replay_report_export():
         assert "replay windows=2 included=2" in stdout.getvalue()
         assert (cli_out / "viewer.html").is_file()
 
+        cli_small = root / "cli_small"
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = live.main([
+                "--replay", str(csv_path), "--out-dir", str(cli_small),
+                "--inertia-window", "0.12",
+            ])
+        assert code == 0
+        cli_report = json.loads(
+            (cli_small / "replay.json").read_text(encoding="utf-8"),
+        )
+        assert cli_report["processing"]["inertia_tracking"]["window_s"] == 0.12
+
         with contextlib.redirect_stderr(io.StringIO()):
             assert live.main(["--replay", str(csv_path)]) == 2
             assert live.main(["--passport", str(passport)]) == 2
+            assert live.main([
+                "--replay", str(csv_path), "--out-dir", str(cli_out),
+                "--inertia-window", "0",
+            ]) == 2
+            assert live.main([
+                "--replay", str(csv_path), "--out-dir", str(cli_out),
+                "--inertia-window", "nan",
+            ]) == 2
+            assert live.main(["--inertia-window", "0.2"]) == 2
 
         bad_passport = root / "bad_passport.json"
         bad_passport.write_text('{"schema": "unknown"}', encoding="utf-8")
