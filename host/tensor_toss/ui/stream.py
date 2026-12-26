@@ -3,7 +3,7 @@
 from ..device.session import Session
 
 _READ_TIMEOUT_S = 0.1
-_STOP_TIMEOUT_S = 0.3
+_STOP_TIMEOUT_S = 2.0
 
 
 def stream_worker(args, set_cmd, out_queue, stop_event):
@@ -23,12 +23,11 @@ def stream_worker(args, set_cmd, out_queue, stop_event):
                 if batch is None:
                     continue
                 sid, samples = batch
-                samples = [
+                converted = [
                     (t_us, s.acc, s.gyro) for t_us, s in samples
-                    if s.acc is not None and s.gyro is not None
                 ]
-                if samples:
-                    out_queue.put(("batch", sid, samples))
+                if converted:
+                    out_queue.put(("batch", sid, converted))
     except Exception as e:
         out_queue.put(("error", str(e)))
     finally:

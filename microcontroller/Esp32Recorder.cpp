@@ -64,35 +64,28 @@ bool Esp32Recorder::startRecording() {
 
   xSemaphoreTake(pollMutex_, portMAX_DELAY);
 
-seq_             = 0;
+  // Чистый старт: пустые FIFO и обнулённые счётчики
+  for (uint8_t i = 0; i < cfg_.sensorCount; i++) {
+    imu_[i].flushFifo();
+  }
+  seq_             = 0;
   packetsEnqueued_ = 0;
   packetsWritten_  = 0;
   packetsDropped_  = 0;
-  tStartUs_        = esp_timer_get_time();   // ставим ДО цикла, чтобы nowRelUs() был >= 0
+  tStartUs_        = esp_timer_get_time();
 
-  StartPayload sp{};                         // обнуляет reserved и неиспользуемые слоты
+  StartPayload sp;
   sp.sensorCount      = cfg_.sensorCount;
+  sp.odrCode          = static_cast<uint8_t>(cfg_.sensorTemplate.odr);
+  sp.accRange         = static_cast<uint8_t>(cfg_.sensorTemplate.accRange);
+  sp.gyrRange         = static_cast<uint8_t>(cfg_.sensorTemplate.gyrRange);
+  sp.accLsbPerG       = imu_[0].accLsbPerG();
+  sp.gyrLsbPerDps     = imu_[0].gyrLsbPerDps();
   sp.espTimeAtStartUs = (uint64_t)tStartUs_;
 
-  for (uint8_t i = 0; i < cfg_.sensorCount; i++) {
-    imu_[i].flushFifo();
-    const uint32_t st   = imu_[i].readSensorTime();
-    const uint32_t tEsp = nowRelUs();
-
-    const Bmi160Config& sc = imu_[i].config();
-    sp.sensors[i].odrCode         = static_cast<uint8_t>(sc.odr);
-    sp.sensors[i].accRange        = static_cast<uint8_t>(sc.accRange);
-    sp.sensors[i].gyrRange        = static_cast<uint8_t>(sc.gyrRange);
-    sp.sensors[i].accLsbPerG      = imu_[i].accLsbPerG();
-    sp.sensors[i].gyrLsbPerDps    = imu_[i].gyrLsbPerDps();
-    sp.sensors[i].tEspStartUs     = tEsp;
-    sp.sensors[i].startSensorTime = st;
-  }
-
-  enqueuePacket(PKT_TYPE_START, PKT_SENSOR_NONE, 0, nowRelUs(), 0,
+  enqueuePacket(PKT_TYPE_START, PKT_SENSOR_NONE, 0, 0,
                 reinterpret_cast<const uint8_t*>(&sp), sizeof(sp), 0,
                 RECORDER_CONTROL_PACKET_WAIT_MS);
-
 
   recording_ = true;
   xSemaphoreGive(pollMutex_);
@@ -113,9 +106,10 @@ void Esp32Recorder::stopRecording() {
   st.durationUs      = nowRelUs();
 
   uint32_t now = nowRelUs();
-  enqueuePacket(PKT_TYPE_STOP, PKT_SENSOR_NONE, now, now, 0,
+  enqueuePacket(PKT_TYPE_STOP, PKT_SENSOR_NONE, now, now,
                 reinterpret_cast<const uint8_t*>(&st), sizeof(st), 0,
                 RECORDER_CONTROL_PACKET_WAIT_MS);
+  xSemaphoreGive(pollMutex_);
 
   // Ждём, пока всё из очереди уйдёт в USB
   uint32_t waitStart = millis();
@@ -156,13 +150,12 @@ void Esp32Recorder::acquisitionLoop() {
 void Esp32Recorder::pollAllSensors() {
   for (uint8_t i = 0; i < cfg_.sensorCount; i++) {
     const uint32_t t0 = nowRelUs();
-    const uint32_t st = imu_[i].readSensorTime();
-    const uint32_t t1 = nowRelUs();
     const size_t   n  = imu_[i].readFifo(fifoBuf_, sizeof(fifoBuf_));
+    const uint32_t t1 = nowRelUs();
     if (n == 0) continue;
 
     const uint16_t flags = (n >= RECORDER_FIFO_NEAR_FULL_BYTES) ? PKT_FLAG_FIFO_NEAR_FULL : 0;
-    enqueuePacket(PKT_TYPE_DATA, i, t0, t1, st, fifoBuf_, (uint16_t)n, flags, 0);
+    enqueuePacket(PKT_TYPE_DATA, i, t0, t1, fifoBuf_, (uint16_t)n, flags, 0);
   }
 }
 
@@ -190,19 +183,19 @@ void Esp32Recorder::senderLoop() {
 // ============================================================
 
 bool Esp32Recorder::enqueuePacket(uint8_t type, uint8_t sensor,
-                                  uint32_t tStartUs, uint32_t tEndUs, uint32_t sensorTime,
+                                  uint32_t tStartUs, uint32_t tEndUs,
                                   const uint8_t* payload, uint16_t len,
                                   uint16_t flags, uint32_t waitMs) {
   PacketHeader h;
   h.magic      = PKT_MAGIC;
   h.type       = type;
   h.sensor     = sensor;
-  h.seq        = seq_++;
+  h.seq        = seq_++;                       // растёт даже при потере: пропуск виден на компьютере
   h.tStartUs   = tStartUs;
   h.tEndUs     = tEndUs;
-  h.sensorTime = sensorTime;
   h.payloadLen = len;
   h.flags      = flags;
+
   memcpy(txPacket_, &h, sizeof(h));
   memcpy(txPacket_ + sizeof(h), payload, len);
   const uint16_t crc = crc16(txPacket_, sizeof(h) + len);

@@ -26,6 +26,8 @@ public:
   bool isRecording() const { return recording_; }
   bool isReady() const { return begun_; }
   const SensorConfig& config() const { return cfg_.sensor; }
+  uint8_t activeMask() const { return activeMask_; }
+  uint8_t failedMask() const { return failedMask_; }
   int8_t  failedSensor() const { return failedSensor_; }
   uint8_t failedChipId() const { return failedChipId_; }
 
@@ -59,6 +61,9 @@ private:
   volatile bool     recording_ = false;
   volatile bool     abortSend_ = false;
   bool              begun_ = false;
+  uint8_t           activeMask_ = 0;
+  uint8_t           activeCount_ = 0;
+  uint8_t           failedMask_ = 0;
   int8_t            failedSensor_ = -1;
   uint8_t           failedChipId_ = 0;
 

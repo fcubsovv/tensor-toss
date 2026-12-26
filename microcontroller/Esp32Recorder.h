@@ -10,7 +10,7 @@
 #include "Bmi160.h"
 #include "protocol.h"
 
-#define RECORDER_MAX_SENSORS   PKT_MAX_SENSORS
+#define RECORDER_MAX_SENSORS   3
 
 // ============================================================
 //  Настройки платы и сбора. Значения по умолчанию подходят
@@ -61,10 +61,10 @@ private:
   void senderLoop();
 
   void     pollAllSensors();
-bool enqueuePacket(uint8_t type, uint8_t sensor,
-                   uint32_t tStartUs, uint32_t tEndUs, uint32_t sensorTime,
-                   const uint8_t* payload, uint16_t len,
-                   uint16_t flags, uint32_t waitMs);
+  bool     enqueuePacket(uint8_t type, uint8_t sensor,
+                         uint32_t tStartUs, uint32_t tEndUs,
+                         const uint8_t* payload, uint16_t len,
+                         uint16_t flags, uint32_t waitMs);
   uint32_t nowRelUs() const;
   static uint16_t crc16(const uint8_t* data, size_t len);
 

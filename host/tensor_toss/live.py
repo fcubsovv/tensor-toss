@@ -5,15 +5,11 @@ import csv
 import sys
 import time
 
-from .device import bmi160
+from .config import DEFAULT_BODY_ID, DEFAULT_REPORTS_DIR
+from .io.csv import CSV_HEADER, sample_row
+from .device import bmi160, protocol
 from .device.session import Session
 from .device.transport import DEFAULT_BAUD, DEFAULT_UDP_PORT, LinkError
-
-CSV_HEADER = [
-    "t_us", "sensor",
-    "ax_m_s2", "ay_m_s2", "az_m_s2",
-    "gx_rad_s", "gy_rad_s", "gz_rad_s",
-]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -42,6 +38,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="live display refresh rate in Hz (default: 5)")
     p.add_argument("--gui", action="store_true",
                    help="open real-time 3D window instead of terminal output")
+    p.add_argument("--reports-dir", default=DEFAULT_REPORTS_DIR,
+                   help=f"experiment reports root (default: {DEFAULT_REPORTS_DIR})")
+    p.add_argument("--body-id", default=DEFAULT_BODY_ID,
+                   help=f"body identifier for reports (default: {DEFAULT_BODY_ID})")
     return p
 
 
@@ -70,12 +70,16 @@ def fmt_vec(v: tuple[float, float, float] | None) -> str:
 
 def run_live(session: Session, args, csv_writer, csv_file) -> None:
     info = session.stream.info
-    count = info.sensor_count
-    latest_acc: list[tuple[float, float, float] | None] = [None] * count
-    latest_gyro: list[tuple[float, float, float] | None] = [None] * count
-    counts = [0] * count
-    prev_counts = [0] * count
-    last_t_us = 0
+    ids = protocol.active_sensor_ids(info)
+    latest_acc: dict[int, tuple[float, float, float] | None] = {
+        sid: None for sid in ids
+    }
+    latest_gyro: dict[int, tuple[float, float, float] | None] = {
+        sid: None for sid in ids
+    }
+    counts = {sid: 0 for sid in ids}
+    prev_counts = {sid: 0 for sid in ids}
+    last_t_us = 0.0
     display_period = 1.0 / args.refresh
     now = time.monotonic()
     last_display = now
@@ -88,6 +92,12 @@ def run_live(session: Session, args, csv_writer, csv_file) -> None:
     for batch in session.batches(timeout=0.2, on_stall=on_stall):
         if batch is not None:
             sid, samples = batch
+            if sid not in counts:
+                counts[sid] = 0
+                prev_counts[sid] = 0
+                latest_acc[sid] = None
+                latest_gyro[sid] = None
+                ids = tuple(sorted(counts))
             counts[sid] += len(samples)
             last_t_us = samples[-1][0]
             for t_us, s in samples:
@@ -96,26 +106,24 @@ def run_live(session: Session, args, csv_writer, csv_file) -> None:
                 if s.gyro is not None:
                     latest_gyro[sid] = s.gyro
                 if csv_writer is not None:
-                    a = s.acc or ("", "", "")
-                    g = s.gyro or ("", "", "")
-                    csv_writer.writerow([f"{t_us:.0f}", sid, *a, *g])
+                    csv_writer.writerow(sample_row(t_us, sid, s.acc, s.gyro))
 
         now = time.monotonic()
         if now < next_display:
             continue
         elapsed = max(now - last_display, 1e-9)
         rates = "  ".join(
-            f"S{i}:{(counts[i] - prev_counts[i]) / elapsed:6.1f}Hz"
-            for i in range(count)
+            f"S{sid}:{(counts[sid] - prev_counts[sid]) / elapsed:6.1f}Hz"
+            for sid in ids
         )
         print(
             f"t={last_t_us / 1e6:8.3f}s  {rates}  "
             f"lost={session.link.stats.lost}  crc={session.link.stats.crc_errors}"
         )
-        for i in range(count):
+        for sid in ids:
             print(
-                f"  S{i}  a={fmt_vec(latest_acc[i])} m/s^2   "
-                f"w={fmt_vec(latest_gyro[i])} rad/s"
+                f"  S{sid}  a={fmt_vec(latest_acc[sid])} m/s^2   "
+                f"w={fmt_vec(latest_gyro[sid])} rad/s"
             )
         if csv_file is not None:
             csv_file.flush()

@@ -66,7 +66,12 @@ void setup() {
 
   if (recorder.begin(RecorderConfig{})) {
     Serial.print("# ready: ");
-    Serial.println(formatSensorConfig(recorder.config()));
+    Serial.print(formatSensorConfig(recorder.config()));
+    Serial.printf(" active_mask=0x%02X", recorder.activeMask());
+    if (recorder.failedMask() != 0) {
+      Serial.printf(" failed_mask=0x%02X", recorder.failedMask());
+    }
+    Serial.println();
   } else {
     // Keep the control loop alive so USB/WiFi monitor and reboot still work.
     Serial.println("# not ready: sensor init failed (recording disabled)");

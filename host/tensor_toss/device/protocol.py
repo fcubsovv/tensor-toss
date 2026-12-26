@@ -46,6 +46,7 @@ class Packet:
 @dataclass(frozen=True)
 class StartInfo:
     sensor_count: int
+    sensor_mask: int
     acc_range: int
     gyr_range: int
     acc_filter: int
@@ -54,6 +55,7 @@ class StartInfo:
     acc_lsb_per_g: float
     gyr_lsb_per_dps: float
     odr_hz: float
+    start_sensor_time: tuple[int, int, int]
 
 
 @dataclass(frozen=True)
@@ -68,6 +70,7 @@ class StreamStats:
     crc_errors: int = 0
     malformed: int = 0
     lost: int = 0
+    duplicates: int = 0
 
 
 def crc16(data: bytes) -> int:
@@ -76,8 +79,11 @@ def crc16(data: bytes) -> int:
 
 def parse_start(payload: bytes) -> StartInfo:
     v = struct.unpack(START_FMT, payload)
+    sensor_count = int(v[0])
+    sensor_mask = int(v[7]) or ((1 << sensor_count) - 1)
     return StartInfo(
-        sensor_count=v[0],
+        sensor_count=sensor_count,
+        sensor_mask=sensor_mask,
         acc_range=v[2],
         gyr_range=v[3],
         acc_filter=v[4],
@@ -86,7 +92,18 @@ def parse_start(payload: bytes) -> StartInfo:
         acc_lsb_per_g=v[8],
         gyr_lsb_per_dps=v[9],
         odr_hz=v[10],
+        start_sensor_time=(int(v[11]), int(v[12]), int(v[13])),
     )
+
+
+def active_sensor_ids(info: StartInfo) -> tuple[int, ...]:
+    """Физические номера активных датчиков из маски START-пакета."""
+    ids = tuple(
+        i for i in range(MAX_SENSORS) if info.sensor_mask & (1 << i)
+    )
+    if not ids:
+        return tuple(range(info.sensor_count))
+    return ids
 
 
 def parse_stop(payload: bytes) -> StopInfo:

@@ -59,7 +59,7 @@ struct StartPayload {
   uint8_t  accFilter;        // значение BWP акселерометра
   uint8_t  gyrFilter;        // значение BWP гироскопа
   uint8_t  fifoTime;         // 1, если в FIFO включены кадры SENSORTIME
-  uint8_t  reserved;         // запас (заполняется нулём)
+  uint8_t  sensorMask;       // бит i = 1, если физический датчик i активен
   float    accLsbPerG;
   float    gyrLsbPerDps;
   float    odrHz;

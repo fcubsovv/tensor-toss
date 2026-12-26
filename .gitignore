@@ -1,0 +1,20 @@
+# OS / editor
+.DS_Store
+/.vscode/
+
+# Python
+__pycache__/
+*.pyc
+
+# PlatformIO / clangd caches
+.pio/
+.cache/
+
+# LaTeX build artifacts
+*.aux
+*.log
+*.out
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz

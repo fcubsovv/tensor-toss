@@ -14,6 +14,20 @@ _ACC_MAX_G = 1.5
 _BIAS_TAU_S = 1.0
 
 
+def static_bias(mean_acc: Vec3, mean_gyro: Vec3) -> tuple[Vec3, Vec3] | None:
+    """Оценить смещения гироскопа и акселерометра по одному окну покоя.
+
+    Средний вектор акселерометра задаёт направление верха (+Z мира); его
+    отклонение от g вдоль этого направления становится acc_bias. Полный
+    3D-вектор смещения акселерометра по одной позе не наблюдается.
+    """
+    n = abs(mean_acc)
+    if not (_ACC_MIN_G * G0 <= n <= _ACC_MAX_G * G0):
+        return None
+    up = mean_acc / n
+    return mean_gyro, mean_acc - up * G0
+
+
 @dataclass
 class Calibration:
     """Изменяемое состояние калибровки одного датчика.
@@ -36,13 +50,14 @@ class Calibration:
         становится acc_bias; средняя угловая скорость — gyro_bias.
         Возвращает начальный кватернион q или None, если |acc| неправдоподобно.
         """
-        n = abs(mean_acc)
-        if not (_ACC_MIN_G * G0 <= n <= _ACC_MAX_G * G0):
+        bias = static_bias(mean_acc, mean_gyro)
+        if bias is None:
             return None
-        up = mean_acc / n
+        gyro_bias, acc_bias = bias
+        up = mean_acc / abs(mean_acc)
         q = Quat.from_two_vectors(up, _WORLD_UP)
-        self.gyro_bias = mean_gyro
-        self.acc_bias = mean_acc - up * G0
+        self.gyro_bias = gyro_bias
+        self.acc_bias = acc_bias
         self.body_offset = Quat.identity()
         self.body_calibrated = False
         self.calibrated = True
