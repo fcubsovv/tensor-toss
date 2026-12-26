@@ -1,0 +1,8 @@
+# Core numerical dependencies (required)
+numpy>=1.24
+scipy>=1.10
+
+# Optional visualization & GIF export (for playback_mpl.py and viewer_3d.py)
+matplotlib>=3.7
+pillow>=9.5
+# Note: MP4 export via render_morph_animation requires system `ffmpeg` installed.

@@ -1,6 +1,6 @@
 # OS / editor
 .DS_Store
-/.vscode/
+.vscode/
 
 # Python
 __pycache__/
@@ -18,3 +18,5 @@ __pycache__/
 *.fls
 *.fdb_latexmk
 *.synctex.gz
+
+compile_commands.json
