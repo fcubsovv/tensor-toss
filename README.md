@@ -1,16 +1,18 @@
-# VPV: паспорт твёрдого тела по трём IMU
+# VPV: паспорт твёрдого тела по 2–3 IMU
 
-**Одно электронное ядро · три BMI160 · свободный полёт + колебания → паспорт тела**
+**Одно электронное ядро · 2–3 BMI160 · свободный полёт + колебания → паспорт тела**
 
 > [!NOTE]
 > Мы восстанавливаем по измерениям не «картинку», а физический паспорт тела:
 > положение ЦМ, тензор инерции (сначала форма, потом абсолютный масштаб),
 > главные оси/моменты, эквивалентную геометрию и диагностику жёсткости.
+> При отказе одного датчика все опыты продолжают работать на оставшихся
+> (два датчика — штатный режим, если третьего нет).
 
 ```mermaid
 flowchart LR
     subgraph HW["Железо"]
-        S["3 × GY-BMI160"] -->|SPI + FIFO| ESP["ESP32"]
+        S["2–3 × GY-BMI160"] -->|SPI + FIFO| ESP["ESP32"]
     end
     subgraph HOSTS["host/tensor_toss"]
         APP["CLI / GUI"] --> RAW["raw.csv + события"]
@@ -23,22 +25,48 @@ flowchart LR
         SCALE --> REPORT
     end
     ESP -->|"USB serial / WiFi UDP"| APP
+    APP -->|"WiFi/USB: save start/stop/status"| ESP
+    ESP -->|"кнопка GPIO0 / записи до 30 с"| FLASH["LittleFS rec_NNN.bin"]
+    FLASH -->|"--flash-get / --import"| APP
     EXP --> SEG
     RAW -->|"load_host_csv"| SEG
     REPORT --> PASSPORT["паспорт тела"]
 ```
 
 <details>
-<summary>Почему именно три IMU и почему паспорт — не «ещё один график»?</summary>
+<summary>Почему 2–3 IMU и почему паспорт — не «ещё один график»?</summary>
 
 - Один IMU даёт форму тензора и ЦМ относительно себя.
-- Второй и третий дают относительные расстояния и повороты, проверку
-  жёсткости и диагностику невязок без внешней линейки.
+- Второй датчик даёт базовую линию и взаимный поворот относительно первого,
+  а третий (если он есть) — резервную проверку жёсткости и невязок без
+  внешней линейки.
+- При отсутствии/отказе третьего датчика прошивка и host автоматически
+  оставляют активные S0/S1 (или любые два), а кампания считает форму и ЦМ по
+  общим датчикам; отдельного «двухдатчикового» режима включать не нужно.
 - Паспорт — это числовая модель, по которой можно предсказать новое
   вращение и сравнить тела/конфигурации. Поэтому в конце появляются
   `summary.json`, `summary.md` и шаблон `templates/passport_schema.json`.
 
 </details>
+
+## Паспорт тела A
+
+Собран по реальным записям: 94 г, два BMI160 (S0+S1), 25 валидных окон
+свободного полёта (13 в `throw_001`, 12 в `throw_002`) и два маятника.
+
+| Величина | Значение |
+|---|---|
+| ЦМ в системе A (ось S0), м | (0.009673, 0.024404, 0.056307), \|c\| = 62.13 мм |
+| Положение S1, м | (0.049966, 0.023209, 0.054822), \|p1\| = 77.72 мм |
+| Главные моменты формы (tr I = 1) | (0.207975, 0.340489, 0.451536) |
+| Абсолютные главные моменты, кг·м² | (1.873e-4, 3.066e-4, 4.066e-4) |
+| Масштаб λ, кг·м² | 9.004647e-4 |
+| Относительная погрешность масштаба | 4.5% |
+
+- Отчёт: [`reports/A/passport/report.md`](reports/A/passport/report.md)
+- Машинный паспорт: [`reports/A/passport/passport.json`](reports/A/passport/passport.json)
+- Исходные данные: [`measurements/A/`](measurements/A/) и
+  [`measurements/reference/throw2.csv`](measurements/reference/throw2.csv)
 
 ## Документация
 
@@ -84,11 +112,46 @@ PYTHONPATH=host python3 -m tensor_toss --wifi
 PYTHONPATH=host:. python3 -m tensor_toss --gui --reports-dir reports --body-id B
 ```
 
+### Локальная запись во flash и импорт
+
+```bash
+# CLI по WiFi (или USB): пишет поток в flash ESP32, пока процесс запущен
+# (до 30 с; Ctrl-C останавливает и сохраняет файл); данные через WiFi не идут
+PYTHONPATH=host:. python3 -m tensor_toss --flash-record --wifi --host 192.168.43.123
+
+# повторный запуск без перезагрузки ESP32 создаёт rec_002.bin и т.д.
+PYTHONPATH=host:. python3 -m tensor_toss --flash-record 5 --wifi --host 192.168.43.123
+
+# список / скачивание + импорт / удаление / импорт готового .bin
+PYTHONPATH=host:. python3 -m tensor_toss --flash-list --wifi --host 192.168.43.123
+PYTHONPATH=host:. python3 -m tensor_toss --flash-get rec_001.bin --raw-out rec_001.bin \
+  --wifi --host 192.168.43.123
+PYTHONPATH=host:. python3 -m tensor_toss --flash-remove rec_001.bin \
+  --wifi --host 192.168.43.123
+# уже скачанный .bin (или кнопка Import .bin в GUI)
+PYTHONPATH=host:. python3 -m tensor_toss --import rec_001.bin --body-id B
+```
+
 ### Офлайн-разбор CSV
 
 ```bash
 PYTHONPATH=. python3 body/examples/from_csv.py capture.csv
 ```
+
+### Офлайн-паспорт по окнам бросков и 3D-просмотр
+
+```bash
+PYTHONPATH=host:. python3 -m tensor_toss --analyze-windows \
+  measurements/reference/throw2.csv \
+  --windows-config templates/window_config.json \
+  --out-dir /tmp/throw2_analysis
+# открыть /tmp/throw2_analysis/viewer.html в браузере
+```
+
+`viewer.html` — самодостаточная 3D-сцена без сети: окна бросков на шкале
+времени, вращение восстановленного тела по $\omega_B$, корпуса датчиков
+S0/S1, ЦМ, главные оси, эллипсоид инерции и векторы $\omega$ и $L$.
+Числа лежат рядом в `passport.json`, сводка — в `report.md`.
 
 ## Карта репозитория
 
@@ -97,7 +160,8 @@ tensor-toss/              прошивка ESP32 (PlatformIO, Arduino)
   src/
     bmi160/               драйвер BMI160, регистры, конфиг
     recorder/             SPI/FIFO, очередь, задачи, пакеты
-    commands/             текстовые команды info/set/start/stop/diag/probe
+    commands/             текстовые команды info/set/start/stop/diag/test/probe/save/dump
+    storage/              локальная запись потока в LittleFS и выгрузка
     wifi/                 WiFi UDP транспорт и discovery
     main.cpp              Serial/WiFi loop, setup, reboot
     protocol.h            бинарный протокол (общий с host)
@@ -105,11 +169,11 @@ tensor-toss/              прошивка ESP32 (PlatformIO, Arduino)
   scripts/gen_wifi_config.py  генерация wifi_config.h из env
 
 host/tensor_toss/         приём на ноутбуке
-  device/                 protocol, bmi160 FIFO, timing, transport, link, session
+  device/                 protocol, bmi160 FIFO, timing, transport, link, session, offline
   model/                  math3d, noise, calibration, rest, attitude (Махони)
-  experiment/             controller (автоцикл опытов), store (сессия)
+  experiment/             controller (автоцикл), store (сессия), importer (.bin), window_report
   io/csv.py               длинный CSV
-  ui/                     Tkinter GUI, 3D-вид, фоновый поток
+  ui/                     Tkinter GUI, live 3D-вид, офлайн 3D-просмотр окон (HTML)
   config.py               host-дефолты
   live.py                 CLI
 
@@ -123,29 +187,33 @@ body/                     офлайн-ядро (чистая физика, бе
   tests/, examples/
 
 docs/                     эта документация
-templates/                шаблоны журнала и паспорта
+measurements/             исходные измерения тела A и reference/throw2.csv
+  A/                      throw_001.bin, throw_002.bin, два маятника
+reports/                  итоговые отчёты (A/passport/) и сессии GUI/импорта
+templates/                шаблоны журнала, паспорта и разметки окон
 personal_tech/            личный технический план (PDF + TeX)
-microcontroller/, get_info.py  legacy-прототип (не текущий поток)
 ```
 
 ## Что уже работает
 
 | Часть | Состояние | Проверка |
 |---|---|---|
-| Прошивка ESP32 | SPI/FIFO, 3 датчика, активное подмножество, USB + WiFi UDP, команды, диагностика | `pio run -e esp32dev` |
-| Host CLI/GUI | приём, CSV, 3D-вид, калибровки, автоцикл `Calibrate static` / `Throw` / `Pendulum`, локальные отчёты | `host/tests/test_host.py` |
-| Офлайн-ядро | форма `I`, ЦМ, `p_i`, `C_i`, маятник, трифиляр, крутильный эталон, совместный масштаб, сегментация, кампания, отчёт | `body/tests/test_body.py` |
+| Прошивка ESP32 | SPI/FIFO с защитой от порчи кадров/SENSORTIME, до 3 датчиков (2 штатно при отсутствии третьего), автоисключение отказавших, USB + WiFi UDP, команды, диагностика, локальная запись ~30 с в LittleFS с буфером 4 КБ и несколькими записями подряд | `pio run -e esp32dev` |
+| Host CLI/GUI | приём, CSV, live 3D-вид, калибровки (с предупреждением о сырой норме ускорения), автоцикл `Calibrate static` / `Throw` / `Pendulum` на активных датчиках (в т.ч. двух), отбрасывание замолчавшего датчика, локальные отчёты, CLI-режим `--flash-record` по WiFi/USB (запись в LittleFS без потока данных через WiFi, Ctrl-C — стоп), несколько записей за сессию ESP32, CLI `--flash-list`/`--flash-get`/`--flash-remove`/`--import`, офлайн-паспорт по окнам с интерактивным 3D HTML | `host/tests/test_host.py` |
+| Офлайн-ядро | форма `I`, ЦМ, `p_i`, `C_i` на 2–3 (и даже 1) датчиках, маятник, трифиляр, крутильный эталон, совместный масштаб, сегментация, кампания с общими датчиками, отчёт | `body/tests/test_body.py` |
 | Синтетика | полный GUI-сценарий и физические тесты на синтетических полётах | оба теста + `demo.py` |
 
 ## Что пока не сделано / ограничения
 
 > [!WARNING]
-> Реальные логи полного трёхдатчикового комплекта через новый конвейер ещё не
-> прогонялись: основная проверка сейчас — синтетика и сборка прошивки.
+> Паспорт тела A собран по реальным логам (два датчика, S0+S1). Основная
+> проверка кода — синтетика, тесты и сборка прошивки; 30-секундная
+> запись/выгрузка из flash, CLI-режим `--flash-record` по WiFi и несколько
+> записей подряд ещё требуют контрольного прогона на железе.
 
 | Область | Ограничение | Где подробнее |
 |---|---|---|
-| Железо | полный набор датчиков требует проверки/ремонта; S2 ранее не отвечал | [EXPERIMENTS.md](docs/EXPERIMENTS.md) |
+| Железо | третий датчик (S2) не используется: комплект работает как 2 IMU (S0+S1); локальная запись через `--flash-record`, WiFi-триггер и выгрузка на железе не проверены | [EXPERIMENTS.md](docs/EXPERIMENTS.md), [FIRMWARE.md](docs/FIRMWARE.md) |
 | Связь | UDP не гарантирует доставку; повторной доставки потерянных пакетов нет | [ARCHITECTURE.md](docs/ARCHITECTURE.md), [HOST.md](docs/HOST.md) |
 | Калибровка | статика убирает смещение gyro и только продольное смещение acc; нет 6-позиционной | [THEORY.md](docs/THEORY.md), [HOST.md](docs/HOST.md) |
 | Модель | нет аэродинамики, временных сдвигов, bootstrap/доверительных интервалов | [THEORY.md](docs/THEORY.md), [BODY.md](docs/BODY.md) |

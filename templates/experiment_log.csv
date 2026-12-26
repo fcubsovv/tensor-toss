@@ -1,4 +1,4 @@
 date,time,body_id,config,mass_kg,sensor_setup,experiment_type,surface,drop_or_angle,fill,file,quality,operator,notes
-2026-12-20,18:00,A,core_only,0.320,"s0 center,s1 +x5cm,s2 +y5cm",static,,,,static_001.csv,ok,oleg,калибровка покоя
+2026-12-20,18:00,A,core_only,0.320,"s0 center,s1 +x5cm",static,,,,static_001.csv,ok,oleg,калибровка покоя
 2026-12-20,18:05,A,core_only,0.320,"...",six_position,+z,,,,six_pos_z.csv,ok,sonya,грань +z
 2026-12-20,18:20,B,box_120x80x50,0.350,"...",flight,,~0.8m,,throw_B_01.csv,ok,oleg,"наклон оси 25°, мягкий мат"

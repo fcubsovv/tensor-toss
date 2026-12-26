@@ -4,6 +4,9 @@
 > `body/` — чистая физика и алгоритмы над уже синхронизированными данными.
 > На вход — `Flight` или CSV; на выход — форма тензора, ЦМ, геометрия,
 > абсолютный масштаб, отчёты. Никакого serial, GUI, портов и Tkinter здесь нет.
+> Модель работает с любым числом активных датчиков ≥1: два датчика — штатный
+> режим (форма, ЦМ, относительное положение/поворот, масштаб), третий даёт
+> дополнительную избыточность и контроль невязок.
 
 ## Слои и зависимости
 
@@ -59,7 +62,9 @@ body/
 и ту же $\omega_B$. Первый активный датчик задаёт систему тела $B$ и начало
 координат; его гироскоп уже содержит всю информацию для уравнения Эйлера.
 Остальные датчики нужны для геометрии, оценки $C_i$ и диагностики
-`rotation_residual`, а не для дублирования формы.
+`rotation_residual`, а не для дублирования формы. Поэтому при отказе любого
+датчика форма и ЦМ продолжают считаться по первому из оставшихся, а при двух
+датчиках сохраняются и относительные $p_i$, $C_i$.
 
 </details>
 
@@ -74,6 +79,7 @@ from body import (
     Campaign, PendulumRecord,
     search_flight, search_oscillation,
     load_host_csv, write_host_csv,
+    orientations, shape_system,
     simulate_flight,
 )
 ```
@@ -81,7 +87,7 @@ from body import (
 | Группа | Имена | Назначение |
 |---|---|---|
 | Данные | `Flight`, `Body`, `SensorArray`, `Principal` | контейнеры с валидацией форм |
-| Форма/геометрия | `fit_flights`, `FlightFit` | форма `I_C`, ЦМ, `p_i`, `C_i`, диагностика |
+| Форма/геометрия | `fit_flights`, `FlightFit`, `orientations`, `shape_system` | форма `I_C`, ЦМ, `p_i`, `C_i`, диагностика; интегрирование $R(t)$ и система $R(t)I\omega=L_0$ для невязок/3D-реплея |
 | Колебания | `fit_oscillation`, `axis_from_gyro`, `physical_pendulum`, `Oscillation`, `AxisMoment` | ось, частота, момент маятника |
 | Масштаб | `scale_inertia`, `pendulum_scale`, `trifilar_moment`, `torsion_constant`, `torsion_moment` | абсолютный `I_C` |
 | Сегментация | `search_flight`, `search_oscillation`, конфиги | окна опытов |
@@ -188,7 +194,11 @@ flowchart LR
 - Окно Савицкого–Голея по умолчанию `DEFAULT_SAVGOL_TIME_S = 0.04` с,
   `polyorder=3`, минимум 5 отсчётов.
 - `identify_geometry` принимает список `(t, gyro_body, acc_body)`; для `M=1`
-  `positions=0`, `cm=-ρ_0`.
+  `positions=0`, `cm=-ρ_0`; для `M=2` оцениваются `p_1` (вектор между
+  датчиками в `B`) и `cm`, а `ρ_i` находятся из $a_i=M(\omega,\varepsilon)\rho_i$.
+  Полный 3D-набор `p_i` требует вращений по разным осям (матрица $M$ должна
+  быть невырожденной); третий датчик даёт не только избыточность, но и
+  диагностику замыкания `position_residual`.
 - В `fit_flights` окно Савицкого–Голея вычисляется из медианного шага времени:
   нечётное, ≥ 5.
 
@@ -305,11 +315,15 @@ stateDiagram-v2
 |---|---|
 | `set_calibration` | копирует смещения по физическим id датчиков |
 | `add_flight` / `add_pendulum` | добавляет окно/запись |
-| `fit_shape` | собирает массив смещений в порядке `sensor_ids` полётов и вызывает `fit_flights` |
-| `fit_absolute` | берёт моменты всех маятников и `scale_inertia` с `effective_mass()` |
+| `fit_shape` | берёт **общие** датчики всех бросков (`_common_sensor_ids`), вырезает из каждого окна только их (`_subset_flight`) и вызывает `fit_flights`; если один датчик выбыл между бросками (3→2), старые и новые окна считаются по оставшимся |
+| `fit_absolute` | берёт моменты всех маятников, при необходимости переводит ось из `sensor_id` в `B` через $C_i$ формы, затем `scale_inertia` с `effective_mass()` |
 | `effective_mass` | явная масса, иначе масса последнего маятника |
 
-`PendulumRecord(label, fit, mass_kg, distance_m).moment()` → `AxisMoment`.
+`PendulumRecord(label, fit, mass_kg, distance_m, sensor_id=None).moment()` →
+`AxisMoment` в осях датчика (или в `B`, если `sensor_id=None`).
+`fit_absolute` для записи с `sensor_id` находит строку этого датчика в общем
+наборе формы, берёт `shape.sensors.rotations[row]` ($C_i$) и поворачивает
+ось в `B` (`axis_B = axis_sensor @ C_i`); если датчика нет в форме — ошибка.
 
 `build_report` формирует `summary.json` (`vpv.experiment_report.v1`):
 `shape` (тензор tr=1, главные моменты/оси, ЦМ, `p_i`, `C_i`, диагностика),
@@ -351,7 +365,7 @@ campaign = Campaign(mass_kg=0.35)
 campaign.set_calibration(gyro_bias, acc_bias)
 campaign.add_flight(flight)
 fit = campaign.fit_shape()
-record = PendulumRecord("p1", fit_oscillation(t, omega), 0.35, 0.12)
+record = PendulumRecord("p1", fit_oscillation(t, omega), 0.35, 0.12, sensor_id=0)
 campaign.add_pendulum(record)
 scale = campaign.fit_absolute(fit.body)
 ```
@@ -374,6 +388,7 @@ PYTHONPATH=. python3 body/examples/from_csv.py capture.csv
 | `test_csv_and_full_passport` | CSV → `Flight` → форма → масштаб → бокс |
 | `test_segmentation` | окно броска, pending/fail, окно колебаний |
 | `test_campaign_and_report` | накопление с физическими id, форма, масштаб, `summary.md` |
+| `test_two_sensor_campaign_and_axis_frame` | два датчика; отказ третьего между бросками (пересечение 3→2), ЦМ/`p_1`, ось маятника из S1 переводится в `B` через $C_1$ |
 | `test_host_csv_writer_roundtrip` | запись/чтение длинного CSV |
 
 ## Ограничения `body/`
@@ -387,4 +402,5 @@ PYTHONPATH=. python3 body/examples/from_csv.py capture.csv
 | Bootstrap/доверительные интервалы | есть только точечные диагностики и `sigma` фита |
 | Клиппинг-флаги | нет автоматического исключения насыщенных окон |
 | Трифиляр с неизвестным `e` | `offset` задаётся явно |
-| Реальные логи | проверка пока на синтетике и CSV |
+| Два датчика вместо трёх | относительных `p_i` меньше (одна база), нет третьего независимого контроля замыкания/жёсткости; при чистом вращении вокруг одной оси геометрия и форма вырождены |
+| Реальные логи | синтетика и тесты покрывают код; реальные логи тела A разобраны в `reports/A/passport/` |
