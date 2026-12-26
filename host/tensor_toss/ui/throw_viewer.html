@@ -86,6 +86,7 @@
     touch-action: none;
   }
   #view.dragging { cursor: grabbing; }
+  #view.panning { cursor: move; }
   .hud {
     position: absolute;
     top: 14px;
@@ -406,7 +407,7 @@
           <span class="badge ok" id="hud-badge">в фите</span>
         </div>
       </div>
-      <div class="hint">ЛКМ — вращать камеру<br>колесо — масштаб<br>Пробел — пуск/пауза · ←/→ — броски</div>
+      <div class="hint">ЛКМ — вращать камеру<br>ПКМ / Shift+ЛКМ — двигать камеру<br>колесо — масштаб · R — сброс<br>Пробел — пуск/пауза · ←/→ — броски</div>
       <div class="legend" id="legend"></div>
     </div>
     <div class="timeline-wrap">
@@ -545,7 +546,7 @@
     loop: true,
     phase: 0,
     activeWi: undefined,
-    cam: { ...CAM_DEFAULT },
+    cam: { ...CAM_DEFAULT, pan: [0, 0, 0] },
     show: AUTO ? {
       path: true, box: true, sensors: true, vectors: true, world: true,
       labels: true,
@@ -1107,15 +1108,49 @@
   }
 
   // ---- 2D canvas projection of the 3D scene ---------------------------
-  function makeProjector() {
-    const { az, el, zoom } = state.cam;
-    const cam = [Math.cos(el) * Math.cos(az), Math.cos(el) * Math.sin(az), Math.sin(el)];
+  function cameraBasis(az, el) {
+    const cam = [
+      Math.cos(el) * Math.cos(az),
+      Math.cos(el) * Math.sin(az),
+      Math.sin(el),
+    ];
     const fwd = cam.map((x) => -x);
     const right = vec.unit(vec.cross(fwd, [0, 0, 1]));
     const up = vec.cross(right, fwd);
+    return { fwd, right, up };
+  }
+
+  function resetCamera() {
+    const pan = state.cam.pan;
+    state.cam.az = CAM_DEFAULT.az;
+    state.cam.el = CAM_DEFAULT.el;
+    state.cam.zoom = CAM_DEFAULT.zoom;
+    if (Array.isArray(pan)) { pan[0] = 0; pan[1] = 0; pan[2] = 0; }
+    else state.cam.pan = [0, 0, 0];
+  }
+
+  function panCameraByPixels(dx, dy) {
+    const { right, up } = cameraBasis(state.cam.az, state.cam.el);
+    const worldPerPixel = view.radius
+      / Math.max(1e-9, Math.min(W, H) * 0.43 * state.cam.zoom);
+    const next = vec.add(
+      state.cam.pan,
+      vec.add(
+        vec.mul(right, -dx * worldPerPixel),
+        vec.mul(up, dy * worldPerPixel),
+      ),
+    );
+    const limit = Math.max(0.5, 4.0 * view.radius);
+    const length = vec.norm(next);
+    state.cam.pan = length > limit ? vec.mul(next, limit / length) : next;
+  }
+
+  function makeProjector() {
+    const { az, el, zoom } = state.cam;
+    const { fwd, right, up } = cameraBasis(az, el);
     const scale = Math.min(W, H) * 0.43 / view.radius * zoom;
     const cx = W * 0.5, cy = H * 0.53;
-    const center = view.center;
+    const center = vec.add(view.center, state.cam.pan || ZERO);
     return (p) => {
       const r = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
       return [
@@ -1506,29 +1541,50 @@
 
   // ---- playback and interaction ---------------------------------------
   let drag = null;
+  canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
   canvas.addEventListener('pointerdown', (ev) => {
-    drag = { x: ev.clientX, y: ev.clientY, az: state.cam.az, el: state.cam.el };
+    const pan = ev.button === 1 || ev.button === 2 || ev.shiftKey;
+    drag = {
+      mode: pan ? 'pan' : 'rotate',
+      x: ev.clientX,
+      y: ev.clientY,
+      az: state.cam.az,
+      el: state.cam.el,
+      pointerId: ev.pointerId,
+    };
     canvas.setPointerCapture(ev.pointerId);
-    canvas.classList.add('dragging');
+    canvas.classList.add(pan ? 'panning' : 'dragging');
+    if (pan) ev.preventDefault();
   });
   canvas.addEventListener('pointermove', (ev) => {
-    if (!drag) return;
-    state.cam.az = drag.az - (ev.clientX - drag.x) * 0.008;
-    state.cam.el = clamp(drag.el + (ev.clientY - drag.y) * 0.008, -1.35, 1.35);
+    if (!drag || ev.pointerId !== drag.pointerId) return;
+    const dx = ev.clientX - drag.x;
+    const dy = ev.clientY - drag.y;
+    if (drag.mode === 'pan') {
+      panCameraByPixels(dx, dy);
+      drag.x = ev.clientX;
+      drag.y = ev.clientY;
+      return;
+    }
+    state.cam.az = drag.az - dx * 0.008;
+    state.cam.el = clamp(drag.el + dy * 0.008, -1.35, 1.35);
   });
   function stopDrag(ev) {
-    if (!drag) return;
+    if (!drag || (ev && ev.pointerId !== drag.pointerId)) return;
+    canvas.classList.remove('dragging', 'panning');
+    if (drag.pointerId != null && canvas.hasPointerCapture(drag.pointerId)) {
+      canvas.releasePointerCapture(drag.pointerId);
+    }
     drag = null;
-    canvas.classList.remove('dragging');
-    if (canvas.hasPointerCapture(ev.pointerId)) canvas.releasePointerCapture(ev.pointerId);
   }
   canvas.addEventListener('pointerup', stopDrag);
   canvas.addEventListener('pointercancel', stopDrag);
+  canvas.addEventListener('lostpointercapture', () => stopDrag());
   canvas.addEventListener('wheel', (ev) => {
     ev.preventDefault();
     state.cam.zoom = clamp(state.cam.zoom * Math.exp(-ev.deltaY * 0.0011), 0.55, 2.8);
   }, { passive: false });
-  canvas.addEventListener('dblclick', () => Object.assign(state.cam, CAM_DEFAULT));
+  canvas.addEventListener('dblclick', resetCamera);
 
   $('play-btn').addEventListener('click', () => {
     if (!state.playing && state.phase >= sampleDuration() - 1e-6) state.phase = 0;
@@ -1570,7 +1626,7 @@
   });
   $('speed').addEventListener('change', () => { state.speed = Number($('speed').value); });
   $('loop').addEventListener('change', () => { state.loop = $('loop').checked; });
-  $('reset-view').addEventListener('click', () => Object.assign(state.cam, CAM_DEFAULT));
+  $('reset-view').addEventListener('click', resetCamera);
 
   window.addEventListener('keydown', (ev) => {
     const tag = (ev.target && ev.target.tagName) || '';
@@ -1585,7 +1641,7 @@
       ev.preventDefault();
       $('next-win').click();
     } else if (ev.key === 'r' || ev.key === 'R' || ev.key === 'к' || ev.key === 'К') {
-      Object.assign(state.cam, CAM_DEFAULT);
+      resetCamera();
     }
   });
 

@@ -1211,6 +1211,8 @@ def test_replay_report_export():
         assert "| 2 |" in markdown and "покой" in markdown
         html = paths["viewer"].read_text(encoding="utf-8")
         assert "__THROW_DATA__" not in html
+        assert "panCameraByPixels" in html
+        assert "ПКМ / Shift+ЛКМ" in html
         marker = '<script id="throw-data" type="application/json">'
         start = html.index(marker) + len(marker)
         embedded = json.loads(html[start:html.index("</script>", start)])
