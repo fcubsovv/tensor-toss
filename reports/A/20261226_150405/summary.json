@@ -1,0 +1,16 @@
+{
+  "schema": "vpv.experiment_report.v1",
+  "updated_at": "2026-12-26T15:04:05+00:00",
+  "mass_kg": null,
+  "calibration": null,
+  "sensor_ids": [
+    0,
+    1
+  ],
+  "throws": [],
+  "pendulums": [],
+  "shape": null,
+  "shape_error": null,
+  "absolute": null,
+  "absolute_error": null
+}

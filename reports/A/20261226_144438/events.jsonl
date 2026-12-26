@@ -1,0 +1,4 @@
+{"time": "2026-12-26T14:44:38+00:00", "event": "session_started", "device": {"sensor_ids": [0, 1], "sensor_count": 2, "sensor_mask": 3, "odr_hz": 800.0, "acc_range": 12, "gyr_range": 0, "acc_filter": 2, "gyr_filter": 2, "fifo_time": false}}
+{"time": "2026-12-26T14:44:38+00:00", "event": "recording_imported", "kind": "flash", "name": "rec_005.bin", "bytes": 71596}
+{"time": "2026-12-26T14:44:38+00:00", "event": "recording_decoded", "samples": 4882, "packets": 311, "duration_s": 3.092771, "crc_errors": 0, "malformed": 0, "lost": 0, "duplicates": 0}
+{"time": "2026-12-26T14:44:38+00:00", "event": "session_closed"}
