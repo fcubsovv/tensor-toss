@@ -1,0 +1,90 @@
+{
+  "title": "Тело A (94 г): окна свободного полёта throw_002",
+  "rest_windows_s": [
+    [
+      0.02,
+      0.7
+    ]
+  ],
+  "windows": [
+    {
+      "label": "T2_01",
+      "start_s": 1.31,
+      "end_s": 1.98,
+      "include": true
+    },
+    {
+      "label": "T2_02",
+      "start_s": 3.38,
+      "end_s": 4.15,
+      "include": true
+    },
+    {
+      "label": "T2_03",
+      "start_s": 5.33,
+      "end_s": 5.98,
+      "include": true
+    },
+    {
+      "label": "T2_04",
+      "start_s": 7.45,
+      "end_s": 8.23,
+      "include": false,
+      "note": "Насыщение gyro: 67 отсчётов датчиков (S0 63, S1 4; 7.450–7.604 с), max компонента |ω_i|≈34.871 рад/с."
+    },
+    {
+      "label": "T2_05",
+      "start_s": 9.75,
+      "end_s": 10.52,
+      "include": true
+    },
+    {
+      "label": "T2_06",
+      "start_s": 12.47,
+      "end_s": 13.23,
+      "include": true
+    },
+    {
+      "label": "T2_07",
+      "start_s": 15.88,
+      "end_s": 16.22,
+      "include": true
+    },
+    {
+      "label": "T2_08",
+      "start_s": 17.8,
+      "end_s": 18.55,
+      "include": true
+    },
+    {
+      "label": "T2_09",
+      "start_s": 19.99,
+      "end_s": 20.73,
+      "include": true
+    },
+    {
+      "label": "T2_10",
+      "start_s": 22.11,
+      "end_s": 22.8,
+      "include": true
+    },
+    {
+      "label": "T2_11",
+      "start_s": 24.37,
+      "end_s": 25.1,
+      "include": true
+    },
+    {
+      "label": "T2_12",
+      "start_s": 26.51,
+      "end_s": 27.3,
+      "include": true
+    },
+    {
+      "label": "T2_13",
+      "start_s": 29.69,
+      "end_s": 29.98,
+      "include": true
+    }
+  ]
+}

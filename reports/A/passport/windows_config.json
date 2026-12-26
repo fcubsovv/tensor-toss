@@ -1,0 +1,234 @@
+{
+  "title": "Тело A (94 г): окна свободного полёта throw_001 + throw_002",
+  "sources": {
+    "throw_001": {
+      "source_bin": "measurements/A/throw_001.bin",
+      "rest_windows_s": [
+        [
+          0.02,
+          0.48
+        ]
+      ]
+    },
+    "throw_002": {
+      "source_bin": "measurements/A/throw_002.bin",
+      "rest_windows_s": [
+        [
+          0.02,
+          0.7
+        ]
+      ]
+    }
+  },
+  "windows": [
+    {
+      "label": "T1_01",
+      "start_s": 0.9,
+      "end_s": 1.44,
+      "include": true,
+      "note": "",
+      "source": "throw_001"
+    },
+    {
+      "label": "T1_02",
+      "start_s": 3.06,
+      "end_s": 3.51,
+      "include": true,
+      "note": "",
+      "source": "throw_001"
+    },
+    {
+      "label": "T1_03",
+      "start_s": 4.99,
+      "end_s": 5.59,
+      "include": true,
+      "note": "",
+      "source": "throw_001"
+    },
+    {
+      "label": "T1_04",
+      "start_s": 7.58,
+      "end_s": 8.16,
+      "include": true,
+      "note": "",
+      "source": "throw_001"
+    },
+    {
+      "label": "T1_05",
+      "start_s": 10.08,
+      "end_s": 10.62,
+      "include": true,
+      "note": "",
+      "source": "throw_001"
+    },
+    {
+      "label": "T1_06",
+      "start_s": 12.35,
+      "end_s": 13.14,
+      "include": true,
+      "note": "",
+      "source": "throw_001"
+    },
+    {
+      "label": "T1_07",
+      "start_s": 14.85,
+      "end_s": 15.55,
+      "include": true,
+      "note": "",
+      "source": "throw_001"
+    },
+    {
+      "label": "T1_08",
+      "start_s": 17.03,
+      "end_s": 17.77,
+      "include": true,
+      "note": "",
+      "source": "throw_001"
+    },
+    {
+      "label": "T1_09",
+      "start_s": 19.32,
+      "end_s": 20.08,
+      "include": true,
+      "note": "",
+      "source": "throw_001"
+    },
+    {
+      "label": "T1_10",
+      "start_s": 21.76,
+      "end_s": 22.35,
+      "include": true,
+      "note": "",
+      "source": "throw_001"
+    },
+    {
+      "label": "T1_11",
+      "start_s": 23.85,
+      "end_s": 24.66,
+      "include": true,
+      "note": "",
+      "source": "throw_001"
+    },
+    {
+      "label": "T1_12",
+      "start_s": 26.78,
+      "end_s": 27.52,
+      "include": true,
+      "note": "",
+      "source": "throw_001"
+    },
+    {
+      "label": "T1_13",
+      "start_s": 29.44,
+      "end_s": 29.98,
+      "include": true,
+      "note": "",
+      "source": "throw_001"
+    },
+    {
+      "label": "T2_01",
+      "start_s": 1.31,
+      "end_s": 1.98,
+      "include": true,
+      "note": "",
+      "source": "throw_002"
+    },
+    {
+      "label": "T2_02",
+      "start_s": 3.38,
+      "end_s": 4.15,
+      "include": true,
+      "note": "",
+      "source": "throw_002"
+    },
+    {
+      "label": "T2_03",
+      "start_s": 5.33,
+      "end_s": 5.98,
+      "include": true,
+      "note": "",
+      "source": "throw_002"
+    },
+    {
+      "label": "T2_04",
+      "start_s": 7.45,
+      "end_s": 8.23,
+      "include": false,
+      "note": "Исключено: насыщение gyro (67 отсчётов датчиков: S0 63, S1 4; 7.450–7.604 с; max компонента |ω_i|≈34.871 рад/с).",
+      "source": "throw_002"
+    },
+    {
+      "label": "T2_05",
+      "start_s": 9.75,
+      "end_s": 10.52,
+      "include": true,
+      "note": "",
+      "source": "throw_002"
+    },
+    {
+      "label": "T2_06",
+      "start_s": 12.47,
+      "end_s": 13.23,
+      "include": true,
+      "note": "",
+      "source": "throw_002"
+    },
+    {
+      "label": "T2_07",
+      "start_s": 15.88,
+      "end_s": 16.22,
+      "include": true,
+      "note": "",
+      "source": "throw_002"
+    },
+    {
+      "label": "T2_08",
+      "start_s": 17.8,
+      "end_s": 18.55,
+      "include": true,
+      "note": "",
+      "source": "throw_002"
+    },
+    {
+      "label": "T2_09",
+      "start_s": 19.99,
+      "end_s": 20.73,
+      "include": true,
+      "note": "",
+      "source": "throw_002"
+    },
+    {
+      "label": "T2_10",
+      "start_s": 22.11,
+      "end_s": 22.8,
+      "include": true,
+      "note": "",
+      "source": "throw_002"
+    },
+    {
+      "label": "T2_11",
+      "start_s": 24.37,
+      "end_s": 25.1,
+      "include": true,
+      "note": "",
+      "source": "throw_002"
+    },
+    {
+      "label": "T2_12",
+      "start_s": 26.51,
+      "end_s": 27.3,
+      "include": true,
+      "note": "",
+      "source": "throw_002"
+    },
+    {
+      "label": "T2_13",
+      "start_s": 29.69,
+      "end_s": 29.98,
+      "include": true,
+      "note": "",
+      "source": "throw_002"
+    }
+  ],
+  "notes": "T2_04 исключено из-за насыщения гироскопа; T2_07 (0.2888 с) включено как короткое валидное окно. Для --analyze-windows сначала импортируйте .bin (--import measurements/A/throw_00X.bin --body-id A), затем используйте windows_throw_001.json / windows_throw_002.json с полученным raw.csv."
+}
