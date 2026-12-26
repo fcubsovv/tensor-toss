@@ -15,6 +15,7 @@
 //    START : StartPayload, один раз в начале записи
 //    DATA  : сырые байты FIFO одного датчика (кадры с заголовками BMI160)
 //    STOP  : StopPayload, один раз в конце записи
+//    FILE  : ответ на dump: offset u32 + байты файла (см. ниже)
 //
 //  Пакеты DATA разных датчиков идут вперемешку. На компьютере байты
 //  каждого датчика (поле sensor) надо склеить в отдельный поток и уже его
@@ -28,6 +29,10 @@
 #define PKT_TYPE_START            1
 #define PKT_TYPE_DATA             2
 #define PKT_TYPE_STOP             3
+#define PKT_TYPE_FILE_DUMP        4
+
+// dump <name> <offset> <length>: payload FILE_DUMP = u32 offset + data.
+#define PKT_DUMP_MAX_CHUNK        960
 
 #define PKT_SENSOR_NONE           0xFF     // для START и STOP
 

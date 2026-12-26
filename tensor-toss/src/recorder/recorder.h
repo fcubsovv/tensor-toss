@@ -30,9 +30,14 @@ public:
   uint8_t failedMask() const { return failedMask_; }
   int8_t  failedSensor() const { return failedSensor_; }
   uint8_t failedChipId() const { return failedChipId_; }
+  uint32_t packetsEnqueued() const { return packetsEnqueued_; }
+  uint32_t packetsDropped() const { return packetsDropped_; }
 
   // Print SPI/chip-id diagnostics for all configured sensors or one CS pin.
   void printDiagnostics(Print& out);
+  // Full reaction test (pins, SPI modes/clocks, registers, SENSORTIME, FIFO).
+  // onlySensor = -1 tests every configured sensor.
+  void runSensorTests(Print& out, int8_t onlySensor = -1);
   void probePin(uint8_t csPin, Print& out);
 
 private:
@@ -41,7 +46,10 @@ private:
   void acquisitionLoop();
   void senderLoop();
   void pollAllSensors();
-  void printSensorDiagnostic(Print& out, uint8_t i);
+  void printSensorReport(Print& out, uint8_t i, bool full);
+  bool busEchoTest(Print& out);
+  void measureBusLines();
+  void printBusLines(Print& out);
   bool enqueuePacket(uint8_t type, uint8_t sensor,
                      uint32_t tStartUs, uint32_t tEndUs, uint32_t sensorTime,
                      const uint8_t* payload, uint16_t len,
@@ -72,6 +80,22 @@ private:
   volatile uint32_t packetsDropped_ = 0;
   uint32_t          seq_ = 0;
   int64_t           tStartUs_ = 0;
+
+  // Runtime "no FIFO data" diagnostics, one line per silent second per sensor.
+  uint32_t lastDataMs_[PKT_MAX_SENSORS] = {};
+  uint32_t lastWarnMs_[PKT_MAX_SENSORS] = {};
+  uint32_t lastBadHeaderMs_[PKT_MAX_SENSORS] = {};
+  uint32_t lastSensorTime_[PKT_MAX_SENSORS] = {};
+  bool     hasSensorTime_[PKT_MAX_SENSORS] = {};
+  bool     warnedNoData_[PKT_MAX_SENSORS] = {};
+
+  struct BusLineLevels {
+    int sckPd = -1, sckPu = -1;
+    int mosiPd = -1, mosiPu = -1;
+    int misoPd = -1, misoPu = -1;
+  };
+  BusLineLevels lines_{};
+  bool hasLines_ = false;
 
   uint8_t fifoBuf_[PKT_MAX_PAYLOAD];
   uint8_t txPacket_[sizeof(PacketHeader) + PKT_MAX_PAYLOAD + PKT_CRC_SIZE];
