@@ -369,7 +369,9 @@ def solve_static_shape(
     end_idx: int | None = None,
     relative_pose: RelativePoseEstimate | None = None,
     use_integral_form: bool = True,
-    span_steps: int = 3,
+    span_steps: int | None = None,
+    span_duration_s: float = 0.035,
+    smooth_omega: bool = False,
     fuse_sensors: bool = True,
     mass_kg: float | None = None,
     scale_factor: float | None = None,
@@ -394,12 +396,27 @@ def solve_static_shape(
         pose = estimate_relative_pose(grid, start_idx=lo, end_idx=hi, smooth_window=smooth_window)
 
     omega = _fuse_gyro_streams(grid, pose if fuse_sensors else None, lo, hi)
+    # Guard against fusing a corrupted/unsynchronized secondary IMU
+    if pose is not None and fuse_sensors and pose.gyro_residual_rmse_rad_s > 0.8:
+        notes.append(
+            f"Secondary gyro disagrees with anchor (rmse={pose.gyro_residual_rmse_rad_s:.2f} rad/s); "
+            "falling back to anchor sensor 0 gyro only."
+        )
+        omega = grid.gyro_0[lo:hi].copy()
+
     omega_s, alpha_s = _smooth_and_differentiate(omega, grid.dt_s, smooth_window=smooth_window)
+    omega_for_int = omega_s if smooth_omega else omega
+    n_seg = omega.shape[0]
+    if span_steps is None:
+        # Physical integration horizon (~35 ms) avoids SNR collapse on 400-800 Hz IMUs
+        eff_span = max(3, min(max(3, n_seg // 6), int(round(float(span_duration_s) / max(grid.dt_s, 1e-6)))))
+    else:
+        eff_span = max(1, min(int(span_steps), max(1, n_seg - 1)))
 
     if use_integral_form:
-        # Use raw fused omega in weak form to avoid Savitzky-Golay boundary bias;
+        # Weak-form integral matrix avoids numerical differentiation of gyro noise;
         # still keep differential matrix residual for apples-to-apples reporting.
-        A = build_integral_euler_matrix(omega, grid.dt_s, span_steps=span_steps)
+        A = build_integral_euler_matrix(omega_for_int, grid.dt_s, span_steps=eff_span)
     else:
         A = build_differential_euler_matrix(omega_s, alpha_s)
 

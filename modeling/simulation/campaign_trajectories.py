@@ -90,6 +90,8 @@ def reconstruct_all_throws(
     lambda_smooth: float = 0.12,
     lambda_tv: float = 0.06,
     mass_kg: float | None = None,
+    inertia_window: Literal["flight", "full_throw"] = "flight",
+    inertia_smooth_omega: bool = False,
 ) -> MultiThrowCampaign:
     """Split a multi-throw stream, reconstruct every throw's 6-DoF trajectory, and fit inertia.
 
@@ -146,8 +148,12 @@ def reconstruct_all_throws(
         status: ThrowStatus = base.status
 
         if fit_inertia:
-            lo = int(seg.flight_slice.start)
-            hi = int(seg.flight_slice.stop)
+            if inertia_window == "full_throw":
+                lo = int(seg.start_idx)
+                hi = int(seg.end_idx)
+            else:
+                lo = int(seg.flight_slice.start)
+                hi = int(seg.flight_slice.stop)
             if hi - lo >= 8:
                 try:
                     static_est = solve_static_shape(
@@ -155,6 +161,7 @@ def reconstruct_all_throws(
                         start_idx=lo,
                         end_idx=hi,
                         mass_kg=mass_kg,
+                        smooth_omega=inertia_smooth_omega,
                         prefer_body_module=False,
                     )
                     tv_est = fit_time_varying_inertia(
@@ -165,6 +172,11 @@ def reconstruct_all_throws(
                         lambda_smooth=lambda_smooth,
                         lambda_tv=lambda_tv,
                     )
+                    if inertia_window == "full_throw":
+                        notes.append(
+                            "Inertia I(t) fitted across full throw window (launch+flight+impact); "
+                            "outside free fall external torque violates torque-free Euler balance."
+                        )
                     residuals["rmse_const_I"] = float(tv_est.const_residual_rmse)
                     residuals["rmse_var_I"] = float(tv_est.residual_rmse)
                     residuals["rmse_reduction_pct"] = float(

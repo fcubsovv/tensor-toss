@@ -182,6 +182,7 @@ def fit_time_varying_inertia(
     fuse_sensors: bool = True,
     gyro_noise_floor: float = 0.02,
     conserve_trace: bool = True,
+    target_dt_s: float | None = 0.005,
 ) -> TimeVaryingInertiaEstimate:
     """Fit a smooth + Total-Variation regularized inertia trajectory ``I(t)``.
 
@@ -189,22 +190,10 @@ def fit_time_varying_inertia(
     ``sum_k sqrt(||theta_{k+1} - theta_k||^2 + eps^2)``, allowing sharp step morphs
     while rejecting high-frequency gyro noise.
 
-    Args:
-        grid: Synchronized two-sensor grid.
-        start_idx: Segment start index (inclusive).
-        end_idx: Segment end index (exclusive).
-        static_estimate: Optional precomputed static baseline; computed automatically if None.
-        lambda_smooth: L2 second-difference smoothness weight.
-        lambda_tv: L1/Huber total-variation weight on step changes.
-        lambda_prior: Weak prior anchor toward ``static_estimate``.
-        lambda_trace: Gauge weight anchoring ``trace(I_k) = 1`` (or ``I_0`` only if
-            ``conserve_trace=False``).
-        tv_irls_iters: Maximum IRLS iterations for the TV term.
-        tv_epsilon: Smoothing constant for isotropic TV denominator.
-        fuse_sensors: Average aligned sensor 1 gyro with anchor sensor 0 gyro.
-        gyro_noise_floor: Expected gyro noise scale used in ``compute_morph_score``.
-        conserve_trace: If True, softly anchors every frame trace to 1.0 (shape morphing);
-            if False, anchors only frame 0 trace to allow isotropic expansion/contraction.
+    For high-rate IMU streams (``dt_s < 0.003 s``, e.g. 400-8000 Hz), automatically
+    bin-averages ``omega`` onto ``target_dt_s`` (default 5 ms / 200 Hz) inside the
+    weak-form solver so noise does not swamp the Euler ``d(I*omega)/dt`` signal, then
+    interpolates the recovered ``I(t)`` smoothly back to every original timestamp.
     """
     hi = grid.t_s.size if end_idx is None else int(end_idx)
     lo = int(start_idx)
@@ -225,8 +214,35 @@ def fit_time_varying_inertia(
         )
 
     t_seg = grid.t_s[lo:hi].copy()
-    omega = _fuse_gyro_streams(grid, static_est.relative_pose if fuse_sensors else None, lo, hi)
-    dt = float(grid.dt_s)
+    omega_full = _fuse_gyro_streams(grid, static_est.relative_pose if fuse_sensors else None, lo, hi)
+    if (
+        static_est.relative_pose is not None
+        and fuse_sensors
+        and static_est.relative_pose.gyro_residual_rmse_rad_s > 0.8
+    ):
+        omega_full = grid.gyro_0[lo:hi].copy()
+
+    dt_full = float(grid.dt_s)
+
+    # Anti-alias bin-average onto ~target_dt_s for very high-rate IMUs so SNR stays healthy
+    bin_size = 1
+    if target_dt_s is not None and dt_full < 0.003 and float(target_dt_s) > dt_full * 1.5:
+        cand_bin = max(1, int(round(float(target_dt_s) / max(dt_full, 1e-9))))
+        if n // cand_bin >= 16:
+            bin_size = cand_bin
+
+    if bin_size > 1:
+        m_bins = n // bin_size
+        used = m_bins * bin_size
+        t_solve = np.mean(t_seg[:used].reshape(m_bins, bin_size), axis=1)
+        omega_solve = np.mean(omega_full[:used].reshape(m_bins, bin_size, 3), axis=1)
+        dt_solve = float(np.median(np.diff(t_solve))) if m_bins > 1 else dt_full * float(bin_size)
+        n_solve = m_bins
+    else:
+        t_solve = t_seg
+        omega_solve = omega_full
+        dt_solve = dt_full
+        n_solve = n
 
     # Normalize static prior to unit trace so regularization weights are scale-consistent.
     I_static = ensure_symmetric_tensor(static_est.inertia)
@@ -234,7 +250,7 @@ def fit_time_varying_inertia(
     I_static_unit = I_static / tr_s if tr_s > 1e-12 else np.eye(3, dtype=np.float64) / 3.0
     theta_static = pack_symmetric_tensor(I_static_unit)
 
-    D_dyn = _build_dynamics_sparse(omega, dt)
+    D_dyn = _build_dynamics_sparse(omega_solve, dt_solve)
     D_dyn_T_D_dyn = (D_dyn.T @ D_dyn).tocsr()
 
     # Scale D1/D2/trace regularization relative to high-frequency dynamics energy,
@@ -244,13 +260,13 @@ def fit_time_varying_inertia(
     scale_reg = max(dyn_energy, 1e-6)
     slow_blocks = np.stack(
         [
-            (_omega_action_matrix(omega[k + 1]) - _omega_action_matrix(omega[k]))
-            + 0.5 * dt * (_gyro_cross_matrix(omega[k]) + _gyro_cross_matrix(omega[k + 1]))
-            for k in range(n - 1)
+            (_omega_action_matrix(omega_solve[k + 1]) - _omega_action_matrix(omega_solve[k]))
+            + 0.5 * dt_solve * (_gyro_cross_matrix(omega_solve[k]) + _gyro_cross_matrix(omega_solve[k + 1]))
+            for k in range(n_solve - 1)
         ],
         axis=0,
     )
-    slow_energy = float(np.mean(np.sum(slow_blocks ** 2, axis=(0, 1))) / max(n - 1, 1))
+    slow_energy = float(np.mean(np.sum(slow_blocks ** 2, axis=(0, 1))) / max(n_solve - 1, 1))
     scale_prior = max(slow_energy, 1e-6)
 
     w_smooth = max(0.0, float(lambda_smooth)) * scale_reg
@@ -260,53 +276,60 @@ def fit_time_varying_inertia(
 
     # Build trace gauge matrix C_tr theta = 1
     if conserve_trace:
-        tr_rows = np.repeat(np.arange(n), 3)
-        tr_cols = np.concatenate([np.array([6 * k, 6 * k + 1, 6 * k + 2]) for k in range(n)])
-        tr_vals = np.ones(3 * n, dtype=np.float64)
-        C_tr = sparse.coo_matrix((tr_vals, (tr_rows, tr_cols)), shape=(n, 6 * n)).tocsr()
-        b_tr = np.ones(n, dtype=np.float64)
+        tr_rows = np.repeat(np.arange(n_solve), 3)
+        tr_cols = np.concatenate([np.array([6 * k, 6 * k + 1, 6 * k + 2]) for k in range(n_solve)])
+        tr_vals = np.ones(3 * n_solve, dtype=np.float64)
+        C_tr = sparse.coo_matrix((tr_vals, (tr_rows, tr_cols)), shape=(n_solve, 6 * n_solve)).tocsr()
+        b_tr = np.ones(n_solve, dtype=np.float64)
     else:
         tr_rows = np.zeros(3, dtype=int)
         tr_cols = np.array([0, 1, 2], dtype=int)
         tr_vals = np.ones(3, dtype=np.float64)
-        C_tr = sparse.coo_matrix((tr_vals, (tr_rows, tr_cols)), shape=(1, 6 * n)).tocsr()
+        C_tr = sparse.coo_matrix((tr_vals, (tr_rows, tr_cols)), shape=(1, 6 * n_solve)).tocsr()
         b_tr = np.ones(1, dtype=np.float64)
 
-    prior_vec = np.tile(theta_static, n)
+    prior_vec = np.tile(theta_static, n_solve)
     H_base = (
         D_dyn_T_D_dyn
-        + w_prior * sparse.eye(6 * n, format="csr")
+        + w_prior * sparse.eye(6 * n_solve, format="csr")
         + w_trace * (C_tr.T @ C_tr)
     )
-    if w_smooth > 0.0 and n >= 3:
-        D2 = _build_diff2_sparse(n)
+    if w_smooth > 0.0 and n_solve >= 3:
+        D2 = _build_diff2_sparse(n_solve)
         H_base = H_base + w_smooth * (D2.T @ D2)
 
     rhs_base = w_prior * prior_vec + w_trace * (C_tr.T @ b_tr)
 
     # IRLS loop for isotropic Total Variation penalty
-    tv_weights = np.ones(n - 1, dtype=np.float64)
+    tv_weights = np.ones(max(0, n_solve - 1), dtype=np.float64)
     x = prior_vec.copy()
     n_iters = max(1, int(tv_irls_iters)) if w_tv > 0.0 else 1
 
     for _ in range(n_iters):
         H = H_base
-        if w_tv > 0.0 and n >= 2:
-            D1_w = _build_diff1_sparse(n, weights=tv_weights)
+        if w_tv > 0.0 and n_solve >= 2:
+            D1_w = _build_diff1_sparse(n_solve, weights=tv_weights)
             H = H + w_tv * (D1_w.T @ D1_w)
         x_new = spsolve(H.tocsc(), rhs_base)
         if not np.all(np.isfinite(x_new)):
             break
         diff_norm = float(np.linalg.norm(x_new - x)) / max(float(np.linalg.norm(x)), 1e-9)
         x = x_new
-        if w_tv > 0.0 and n >= 2:
-            thetas_iter = x.reshape(n, 6)
+        if w_tv > 0.0 and n_solve >= 2:
+            thetas_iter = x.reshape(n_solve, 6)
             step_norms = np.linalg.norm(np.diff(thetas_iter, axis=0), axis=1)
             tv_weights = tv_epsilon / np.sqrt(step_norms ** 2 + tv_epsilon ** 2)
         if diff_norm < 1e-4:
             break
 
-    thetas_raw = x.reshape(n, 6)
+    thetas_solve = x.reshape(n_solve, 6)
+    if bin_size > 1:
+        thetas_raw = np.empty((n, 6), dtype=np.float64)
+        for col in range(6):
+            thetas_raw[:, col] = np.interp(t_seg, t_solve, thetas_solve[:, col])
+    else:
+        thetas_raw = thetas_solve
+
     tensors = np.empty((n, 3, 3), dtype=np.float64)
     thetas = np.empty((n, 6), dtype=np.float64)
     box_dims = np.empty((n, 3), dtype=np.float64)
@@ -332,10 +355,17 @@ def fit_time_varying_inertia(
         box_dims[k] = np.array([b_k.a, b_k.b, b_k.c], dtype=np.float64)
         feas_mask[k] = b_k.is_feasible
 
-    # Compute apples-to-apples weak-form momentum residuals for const_I vs var_I(t)
-    const_vec = np.tile(theta_static, n)
-    const_res_vec = (D_dyn @ const_vec).reshape(n - 1, 3)
-    tv_res_vec = (D_dyn @ thetas.reshape(-1)).reshape(n - 1, 3)
+    # Compute apples-to-apples weak-form momentum residuals on the solver grid
+    if bin_size > 1:
+        thetas_eval = np.empty((n_solve, 6), dtype=np.float64)
+        for col in range(6):
+            thetas_eval[:, col] = np.interp(t_solve, t_seg, thetas[:, col])
+    else:
+        thetas_eval = thetas
+
+    const_vec = np.tile(theta_static, n_solve)
+    const_res_vec = (D_dyn @ const_vec).reshape(n_solve - 1, 3)
+    tv_res_vec = (D_dyn @ thetas_eval.reshape(-1)).reshape(n_solve - 1, 3)
 
     const_res_step = np.linalg.norm(const_res_vec, axis=1)
     tv_res_step = np.linalg.norm(tv_res_vec, axis=1)
@@ -345,10 +375,14 @@ def fit_time_varying_inertia(
     tv_mse = float(np.mean(tv_res_step ** 2))
     tv_rmse = float(np.sqrt(tv_mse))
 
-    # Align residual array to length N for plotting/scenes
-    residuals_n = np.empty(n, dtype=np.float64)
-    residuals_n[:-1] = tv_res_step
-    residuals_n[-1] = tv_res_step[-1]
+    # Align residual array to full length N for plotting/scenes
+    if bin_size > 1:
+        t_step = 0.5 * (t_solve[:-1] + t_solve[1:])
+        residuals_n = np.interp(t_seg, t_step, tv_res_step)
+    else:
+        residuals_n = np.empty(n, dtype=np.float64)
+        residuals_n[:-1] = tv_res_step
+        residuals_n[-1] = tv_res_step[-1]
 
     decomp = decompose_inertia_modes(t_seg, tensors)
     morph = compute_morph_score(
@@ -356,10 +390,15 @@ def fit_time_varying_inertia(
         tv_residual_rmse=tv_rmse,
         decomposition=decomp,
         identifiability=static_est.identifiability,
-        gyro_noise_floor=gyro_noise_floor * max(dt, 1e-3) * 2.0,
+        gyro_noise_floor=gyro_noise_floor * max(dt_solve, 1e-3) * 2.0,
     )
 
     notes: list[str] = list(morph.notes)
+    if bin_size > 1:
+        notes.append(
+            f"Anti-alias bin-averaged high-rate gyro ({1.0/dt_full:.0f} Hz -> {1.0/dt_solve:.0f} Hz, "
+            f"bin={bin_size}) inside TV inertia solver and interpolated back to {n} frames."
+        )
     if psd_clamped > 0:
         notes.append(f"Clamped eigenvalues to remain PSD in {psd_clamped}/{n} frames.")
     if not np.all(feas_mask):
@@ -372,7 +411,7 @@ def fit_time_varying_inertia(
         t_s=t_seg,
         tensors=tensors,
         thetas=thetas,
-        omega_body=omega,
+        omega_body=omega_full,
         residuals=residuals_n,
         residual_mse=tv_mse,
         residual_rmse=tv_rmse,

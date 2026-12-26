@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import csv
 from pathlib import Path
-from typing import Sequence
+from typing import Literal, Sequence
 
 import numpy as np
 
@@ -212,21 +212,69 @@ def _interpolated_fraction(t_src: np.ndarray, t_dst: np.ndarray, tol_s: float) -
     return float(np.mean(dist > tol_s))
 
 
+def _is_fifo_burst_timestamps(
+    t_s: np.ndarray,
+    gyro: np.ndarray,
+) -> tuple[bool, str]:
+    """Detect FIFO/polling burst timestamps where ``t_us`` clusters while samples are uniform.
+
+    True dropped packets make ``||delta_gyro||`` scale linearly with ``dt``.
+    FIFO/polling burst timestamps instead show huge ``dt`` jumps (e.g. >100x burst spacing)
+    while ``||delta_gyro||`` between adjacent moving samples barely changes (<=4x).
+    """
+    if t_s.size < 40:
+        return False, ""
+    dts = np.diff(t_s)
+    pos = dts[dts > 0.0]
+    if pos.size < 20:
+        return False, ""
+    med_dt = float(np.median(pos))
+    avg_dt = float(t_s[-1] - t_s[0]) / max(float(t_s.size - 1), 1.0)
+    if med_dt <= 0.0 or avg_dt / med_dt < 2.5:
+        return False, ""
+
+    g_norm = np.linalg.norm(gyro[1:], axis=1)
+    dg_norm = np.linalg.norm(np.diff(gyro, axis=0), axis=1)
+    moving = (g_norm > 1.5) & (dts > 0.0)
+    small_mask = moving & (dts <= 2.5 * med_dt)
+    big_mask = moving & (dts >= 5.0 * med_dt)
+    if int(np.sum(small_mask)) >= 15 and int(np.sum(big_mask)) >= 5:
+        med_s_dt = float(np.median(dts[small_mask]))
+        med_b_dt = float(np.median(dts[big_mask]))
+        med_s_dw = float(np.median(dg_norm[small_mask]))
+        med_b_dw = float(np.median(dg_norm[big_mask]))
+        dt_ratio = med_b_dt / max(med_s_dt, 1e-12)
+        dw_ratio = med_b_dw / max(med_s_dw, 1e-9)
+        if dt_ratio >= 8.0 and dw_ratio <= 4.0:
+            return (
+                True,
+                f"FIFO/burst timestamps detected (dt_gap/dt_burst={dt_ratio:.1f}x "
+                f"vs dw_gap/dw_burst={dw_ratio:.2f}x; median dt={med_dt*1e6:.0f}us "
+                f"vs true avg dt={avg_dt*1e3:.3f}ms / {1.0/avg_dt:.1f}Hz).",
+            )
+    return False, ""
+
+
 def build_uniform_grid(
     raw: RawSensorFrame,
     *,
     dt_s: float | None = None,
     min_samples: int = 8,
     max_gap_factor: float = 10.0,
+    timestamp_mode: Literal["auto", "native", "uniform_index"] = "auto",
 ) -> UniformGridFrame:
     """Sort, deduplicate, intersect time ranges, and interpolate both sensors onto one grid.
 
     Args:
         raw: ``RawSensorFrame`` containing two active sensors.
         dt_s: Optional grid spacing in seconds. Defaults to the median of combined
-            positive intra-sensor intervals.
+            positive intra-sensor intervals (or effective average rate when burst-logged).
         min_samples: Minimum number of synchronized samples required.
         max_gap_factor: Recorded in metadata as a warning threshold for large gaps.
+        timestamp_mode: ``"auto"`` detects FIFO/polling burst timestamps (where ``dt`` jumps
+            dramatically while gyro increments remain uniform) and redistributes sample
+            timestamps uniformly between ``t[0]`` and ``t[-1]``. Pass ``"native"`` to force
+            raw CSV timestamps or ``"uniform_index"`` to always assume uniform sampling.
 
     Returns:
         ``UniformGridFrame`` synchronized on the overlapping interval.
@@ -245,6 +293,31 @@ def build_uniform_grid(
     if t0.size < 2 or t1.size < 2:
         raise DegenerateDataError("Each sensor must contain at least 2 unique timestamps.")
 
+    notes: list[str] = []
+    max_gap_0 = float(np.max(np.diff(t0))) if t0.size > 1 else 0.0
+    max_gap_1 = float(np.max(np.diff(t1))) if t1.size > 1 else 0.0
+
+    use_uniform_index = False
+    if timestamp_mode == "uniform_index":
+        use_uniform_index = True
+        notes.append("timestamp_mode='uniform_index': reassigned sensor timestamps uniformly over span.")
+    elif timestamp_mode == "auto":
+        burst0, msg0 = _is_fifo_burst_timestamps(t0, g0)
+        burst1, msg1 = _is_fifo_burst_timestamps(t1, g1)
+        if burst0 or burst1:
+            use_uniform_index = True
+            detail = msg0 or msg1
+            notes.append(
+                f"{detail} Reassigned timestamps uniformly over each sensor's native span."
+            )
+
+    if use_uniform_index:
+        t0 = np.linspace(float(t0[0]), float(t0[-1]), t0.size, dtype=np.float64)
+        t1 = np.linspace(float(t1[0]), float(t1[-1]), t1.size, dtype=np.float64)
+        timestamp_mode_used = "uniform_index"
+    else:
+        timestamp_mode_used = "native"
+
     overlap_start = float(max(t0[0], t1[0]))
     overlap_end = float(min(t0[-1], t1[-1]))
     if overlap_end <= overlap_start:
@@ -260,7 +333,18 @@ def build_uniform_grid(
         pos_diffs = np.concatenate([d0[d0 > 0], d1[d1 > 0]])
         if pos_diffs.size == 0:
             raise DegenerateDataError("Unable to infer positive sampling interval dt_s.")
-        step = float(np.median(pos_diffs))
+        med_step = float(np.median(pos_diffs))
+        avg_dt_0 = float(t0[-1] - t0[0]) / max(float(t0.size - 1), 1.0)
+        avg_dt_1 = float(t1[-1] - t1[0]) / max(float(t1.size - 1), 1.0)
+        avg_step = 0.5 * (avg_dt_0 + avg_dt_1)
+        if not use_uniform_index and avg_step > 2.5 * med_step:
+            notes.append(
+                f"Large gap ratio detected (median dt={med_step:.6f}s vs avg dt={avg_step:.6f}s); "
+                "using average effective sample interval to avoid excessive upsampling."
+            )
+            step = avg_step
+        else:
+            step = med_step
     else:
         step = float(dt_s)
         if not np.isfinite(step) or step <= 0.0:
@@ -286,10 +370,7 @@ def build_uniform_grid(
     a1_g = _interp_matrix(t1, a1, t_grid)
     g1_g = _interp_matrix(t1, g1, t_grid)
 
-    max_gap_0 = float(np.max(np.diff(t0))) if t0.size > 1 else 0.0
-    max_gap_1 = float(np.max(np.diff(t1))) if t1.size > 1 else 0.0
-    notes: list[str] = []
-    if max(max_gap_0, max_gap_1) > max_gap_factor * step:
+    if not use_uniform_index and max(max_gap_0, max_gap_1) > max_gap_factor * step:
         notes.append(
             f"Large native timestamp gap detected (sensor {raw.anchor_sensor_id}: "
             f"{max_gap_0:.4f}s, sensor {raw.secondary_sensor_id}: {max_gap_1:.4f}s vs dt={step:.4f}s)."
@@ -318,6 +399,7 @@ def build_uniform_grid(
             "max_native_gap_s_1": max_gap_1,
             "raw_samples_0": int(t0.size),
             "raw_samples_1": int(t1.size),
+            "timestamp_mode_used": timestamp_mode_used,
             "notes": tuple(notes),
         },
     )

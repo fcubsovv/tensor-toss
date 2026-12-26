@@ -22,6 +22,135 @@ def _moving_average(x: np.ndarray, window: int) -> np.ndarray:
     return np.convolve(padded, kernel, mode="valid")
 
 
+def _skew_matrix(v: np.ndarray) -> np.ndarray:
+    """Return the 3x3 skew-symmetric cross-product matrix ``[v]_x``."""
+    return np.array(
+        [
+            [0.0, -v[2], v[1]],
+            [v[2], 0.0, -v[0]],
+            [-v[1], v[0], 0.0],
+        ],
+        dtype=np.float64,
+    )
+
+
+def _detect_off_com_flight_mask(
+    grid: UniformGridFrame,
+    a_s: np.ndarray,
+    g_s: np.ndarray,
+    *,
+    min_spin_rad_s: float = 5.0,
+    max_accel_m_s2: float = 18.0,
+    min_duration_s: float = 0.12,
+    max_lever_arm_m: float = 0.35,
+    max_residual_m_s2: float = 4.0,
+    max_relative_residual: float = 0.45,
+) -> np.ndarray:
+    """Detect high-spin free-fall windows where IMU lever-arm acceleration exceeds low-g threshold.
+
+    When an IMU sits distance ``r`` from the center of mass during torque-free tumbling,
+    its accelerometer reads ``a = alpha x r + omega x (omega x r)``. At 15-20 rad/s and
+    r = 4-6 cm, ``||a||`` is 5-13 m/s^2, causing plain ``||a|| < 3.2`` detection to miss
+    the flight arc completely. This helper fits a constant 3D lever arm ``r`` per candidate
+    high-spin run (2-pass robust trim) and flags the core low-residual interval as flight.
+    """
+    n = grid.t_s.size
+    mask = np.zeros(n, dtype=bool)
+    dt = max(float(grid.dt_s), 1e-6)
+    min_samples = max(8, int(round(min_duration_s / dt)))
+    if n < min_samples:
+        return mask
+
+    cand = (g_s > min_spin_rad_s) & (a_s < max_accel_m_s2)
+    if int(np.sum(cand)) < min_samples:
+        return mask
+
+    # Gently smooth gyro for stable angular acceleration estimate.
+    hw = max(1, int(round(0.008 / dt)))
+    w_sm = np.empty_like(grid.gyro_0)
+    for col in range(3):
+        w_sm[:, col] = _moving_average(grid.gyro_0[:, col], 2 * hw + 1)
+
+    ha = max(1, int(round(0.015 / dt)))
+    alpha = np.empty_like(w_sm)
+    for i in range(n):
+        lo = max(0, i - ha)
+        hi = min(n - 1, i + ha)
+        denom = max(float(grid.t_s[hi] - grid.t_s[lo]), 1e-6)
+        alpha[i] = (w_sm[hi] - w_sm[lo]) / denom
+
+    # Precompute 3x3 design matrix M_i s.t. M_i @ r = alpha_i x r + omega_i x (omega_i x r).
+    def _build_M_block(indices: np.ndarray) -> np.ndarray:
+        m = indices.size
+        M = np.empty((m, 3, 3), dtype=np.float64)
+        for k, idx in enumerate(indices):
+            wx = _skew_matrix(w_sm[idx])
+            ax = _skew_matrix(alpha[idx])
+            M[k] = ax + wx @ wx
+        return M
+
+    def _fit_lever_arm(M: np.ndarray, a_obs: np.ndarray) -> tuple[np.ndarray | None, np.ndarray]:
+        A_flat = M.reshape(-1, 3)
+        b_flat = a_obs.reshape(-1)
+        ATA = A_flat.T @ A_flat + 1e-3 * np.eye(3, dtype=np.float64)
+        ATb = A_flat.T @ b_flat
+        try:
+            r = np.linalg.solve(ATA, ATb)
+        except np.linalg.LinAlgError:
+            return None, np.full(M.shape[0], np.inf, dtype=np.float64)
+        pred = np.einsum("kij,j->ki", M, r)
+        res = np.linalg.norm(a_obs - pred, axis=1)
+        return r, res
+
+    # Scan contiguous candidate runs.
+    i = 0
+    smooth_res_win = max(1, int(round(0.02 / dt)))
+    while i < n:
+        if not cand[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and cand[j]:
+            j += 1
+        if j - i >= min_samples:
+            idxs = np.arange(i, j, dtype=int)
+            M_all = _build_M_block(idxs)
+            a_all = grid.accel_0[idxs]
+            r1, res1 = _fit_lever_arm(M_all, a_all)
+            if r1 is not None:
+                inliers = res1 < max_residual_m_s2 * 1.15
+                if int(np.sum(inliers)) >= min_samples:
+                    r2, res2_in = _fit_lever_arm(M_all[inliers], a_all[inliers])
+                    if r2 is not None and float(np.linalg.norm(r2)) <= max_lever_arm_m:
+                        med_w = float(np.median(g_s[idxs[inliers]]))
+                        rms_res = float(np.sqrt(np.mean(res2_in ** 2)))
+                        rms_a = float(np.sqrt(np.mean(np.sum(a_all[inliers] ** 2, axis=1))))
+                        if (
+                            med_w >= 6.0
+                            and rms_res < 3.5
+                            and rms_a > 1.0
+                            and (rms_res / rms_a) < max_relative_residual
+                        ):
+                            pred_all = np.einsum("kij,j->ki", M_all, r2)
+                            res_all = np.linalg.norm(a_all - pred_all, axis=1)
+                            res_s = _moving_average(res_all, smooth_res_win)
+                            core = res_s < max_residual_m_s2
+                            # Keep only contiguous core runs of at least min_samples.
+                            p = 0
+                            while p < core.size:
+                                if not core[p]:
+                                    p += 1
+                                    continue
+                                q = p
+                                while q < core.size and core[q]:
+                                    q += 1
+                                if q - p >= min_samples:
+                                    mask[i + p : i + q] = True
+                                p = q
+        i = j
+    return mask
+
+
 def detect_flight_regime(
     grid: UniformGridFrame,
     *,
@@ -30,11 +159,14 @@ def detect_flight_regime(
     rest_gyro_threshold_rad_s: float = 0.6,
     smooth_window_s: float = 0.03,
     min_segment_samples: int = 3,
+    allow_off_com_flight: bool = True,
 ) -> list[FlightSegment]:
     """Classify each sample into ``rest``, ``launch``, ``flight``, ``impact``, or ``settle``.
 
     Heuristic physics logic on anchor sensor specific force ``||a_0||`` and ``||omega_0||``:
-    - Free-fall flight exhibits low specific force (``||a_0|| < flight_accel_threshold``).
+    - Free-fall flight exhibits low specific force (``||a_0|| < flight_accel_threshold``),
+      OR (when ``allow_off_com_flight=True``) high-spin tumbling whose acceleration is
+      accurately explained by a constant IMU lever arm ``alpha x r + omega x (omega x r)``.
     - High acceleration before flight is tagged ``launch``; high acceleration after flight
       is tagged ``impact`` (followed by ``settle`` before returning to ``rest``).
     """
@@ -49,6 +181,9 @@ def detect_flight_regime(
     g_s = _moving_average(g_norm, win)
 
     is_flight = a_s < flight_accel_threshold_m_s2
+    if allow_off_com_flight:
+        off_com_flight = _detect_off_com_flight_mask(grid, a_s, g_s)
+        is_flight = is_flight | off_com_flight
     is_impulse = a_s > impulse_accel_threshold_m_s2
     is_rest = (np.abs(a_s - GRAVITY_M_S2) < 2.0) & (g_s < rest_gyro_threshold_rad_s)
 
