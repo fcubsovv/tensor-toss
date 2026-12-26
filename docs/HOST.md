@@ -30,7 +30,8 @@ host/tensor_toss/
 │   ├── controller.py     Experiment: автоцикл опытов
 │   ├── store.py          ExperimentStore: reports/<body>/<session>
 │   ├── importer.py       импорт .bin → новая сессия reports/<body>/<session>
-│   └── window_report.py  офлайн-паспорт по размеченным окнам + 3D HTML
+│   ├── window_report.py  офлайн-паспорт по размеченным окнам + 3D HTML
+│   └── replay_report.py  авто-реплей: окна, траектория, скользящий бокс + 3D HTML
 ├── io/csv.py             длинный CSV
 └── ui/
     ├── gui.py            Tkinter-окно
@@ -94,14 +95,18 @@ PYTHONPATH=host python3 -m tensor_toss [опции]
 | `--import PATH` | — | импортировать уже скачанный `.bin` в новую сессию, выйти |
 | `--analyze-windows CSV` | — | офлайн-фит размеченных окон из CSV и отчёт `passport.json`/`report.md`/`viewer.html`, выйти |
 | `--windows-config JSON` | — | конфиг окон и окон покоя для `--analyze-windows` |
-| `--out-dir DIR` | — | каталог артефактов для `--analyze-windows` |
+| `--out-dir DIR` | — | каталог артефактов для `--analyze-windows` или `--replay` |
+| `--replay CSV` | — | авто-найти окна полёта в CSV, построить траекторию/бокс и `replay.json`/`report.md`/`viewer.html`, выйти |
+| `--passport JSON` | — | необязательный паспорт тела для `--replay`: калибровка acc, геометрия датчиков, имя и масштаб бокса |
 
 Если переданы `--odr`, `--acc-range` и т.п., host перед стартом потока
 отправляет `set …`; иначе используются настройки прошивки.
 `--flash-record`, `--flash-list`, `--flash-get`, `--flash-remove`, `--import`,
-`--analyze-windows` — взаимоисключающие команды: они не сочетаются с `--gui`,
-`--csv` и друг с другом (исключение — `--raw-out` только с `--flash-get`);
-для `--analyze-windows` обязательны `--windows-config` и `--out-dir`.
+`--analyze-windows`, `--replay` — взаимоисключающие команды: они не сочетаются
+с `--gui`, `--csv` и друг с другом (исключение — `--raw-out` только с
+`--flash-get`); для `--analyze-windows` обязательны `--windows-config` и
+`--out-dir`, для `--replay` обязателен `--out-dir`, а `--passport` допустим
+только с `--replay`.
 `--flash-record` принимает опциональный аргумент `SECONDS` (`1..30`), без
 аргумента действует максимум `30` с.
 
@@ -141,6 +146,12 @@ PYTHONPATH=host:. python3 -m tensor_toss --analyze-windows \
   --windows-config templates/window_config.json \
   --out-dir /tmp/throw2_analysis
 # затем открыть /tmp/throw2_analysis/viewer.html в браузере
+
+# Авто-реплей без разметки: окна, траектория ЦМ, скользящий бокс
+PYTHONPATH=host:. python3 -m tensor_toss --replay \
+  measurements/reference/throw2.csv \
+  --passport reports/A/passport/passport.json \
+  --out-dir /tmp/throw2_replay
 ```
 
 Импортированная запись может содержать 2 датчика (в т.ч. с разреженными id):
@@ -262,6 +273,34 @@ sequenceDiagram
 > совпадает с B), поэтому yaw не привязан к внешней системе. Абсолютный
 > масштаб $I$ в кг·м² свободный полёт не даёт — это по-прежнему задача
 > маятника/трифиляра/крутильного эталона.
+
+### Авто-реплей: `--replay`
+
+`--replay CSV --out-dir DIR [--passport JSON]` не требует размеченных окон:
+физика автопоиска и трекинга остаётся в `body/`, а `replay_report.py` только
+оркестрирует пайплайн и сохраняет `replay.json` (`vpv.replay.v1`),
+`report.md` и `viewer.html`.
+
+- `detect_flights` (`body/experiment/windows.py`) находит опоры/покои по
+  gyro и норме acc, сканирует качество формы, грубо оценивает $\rho_0$ по
+  одному датчику, выделяет участки с малым внешним ускорением и уточняет
+  окна общим фитом; несовместимые по форме окна остаются в отчёте как
+  исключённые.
+- `prepare_motion` и `trajectory_window` (`body/identification/motion.py`)
+  считают $a_{ext}$ в осях B, привязывают ориентацию к гравитации по
+  последнему покою/квазипокою перед окном и интегрируют положение ЦМ от
+  нулевой скорости; при отсутствии опоры траектория помечается как условная.
+- `track_flight_inertia` (`body/identification/tracking.py`) оценивает
+  скользящую форму $I(t)/\operatorname{tr}I$ с регуляризацией к общему
+  тензору и строит пропорциональный бокс единичного объёма
+  (`box_sides_from_ratios`).
+- `--passport JSON` (схема `vpv.body_passport.v1`) применяет покомпонентную
+  калибровку acc (`scale_s`, `bias_sensor_m_s2`), подставляет геометрию
+  $p_i,C_i$ и масштаб бокса; без паспорта используются сырой acc и
+  геометрия из самих окон.
+- Автоматический `viewer.html` показывает траекторию ЦМ, бокс с меняющимися
+  сторонами, корпуса S0/S1, вектор $\omega$, сетку мира, опору окна и
+  невязку формы; окна вне фита видны и помечены.
 
 ## GUI
 
@@ -606,6 +645,7 @@ PYTHONPATH=host:. python3 host/tests/test_host.py
 | `test_flash_link_commands` | `Link`: `save start/status/stop`, `failed`, `dropped/enqueued`, `remove` |
 | `test_flash_record_cli` | `--flash-record`: запись до авто-стопа, повторный запуск → `rec_002.bin`, Ctrl-C → `save stop`, `--flash-remove`, валидация флагов |
 | `test_window_report_export` | синтетические 2 окна → `passport.json`/`report.md`/`viewer.html`, `include=false`, валидация конфига и CLI |
+| `test_replay_report_export` | авто-реплей двух синтетических бросков → окна/траектория/скользящий бокс, `replay.json`/`report.md`/`viewer.html`, паспорт с калибровкой и геометрией, CLI `--replay` |
 
 > [!WARNING]
 > Host пока не делает: 6-позиционную калибровку acc, оценку временных
