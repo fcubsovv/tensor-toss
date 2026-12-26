@@ -10,24 +10,30 @@
 flowchart TB
     subgraph DEVICE["tensor-toss/ — ESP32"]
         direction LR
-        IMU["3 × BMI160<br/>SPI + FIFO"] --> REC["Recorder<br/>опрос 20 мс"]
+        IMU["2–3 × BMI160<br/>SPI + FIFO"] --> REC["Recorder<br/>опрос 20 мс"]
         REC --> Q["MessageBuffer<br/>64 КБ"]
         Q --> SND["Sender<br/>retry send"]
         SND --> SER["USB Serial<br/>921600"]
         SND --> UDP["WiFi UDP<br/>:44444"]
+        SND --> FLASH["LocalStore<br/>LittleFS rec_NNN.bin"]
         CMD["commands.cpp"] --> REC
+        CMD --> FLASH
     end
 
     subgraph HOST["host/tensor_toss/ — ноутбук"]
         direction TB
         TR["transport.py<br/>Serial / UDP"] --> LINK["link.py<br/>seq / STOP / START"]
         LINK --> STR["Stream<br/>FIFO → СИ + время"]
+        OFF["offline.py<br/>.bin → Stream"] --> STR
         STR --> SESS["session.py<br/>батчи (sid, samples)"]
         SESS --> CLI["live.py<br/>CLI / CSV"]
-        SESS --> WORK["ui/stream.py<br/>фон GUI"]
-        WORK --> GUI["ui/gui.py<br/>3D + опыты"]
+        IMP["experiment/importer.py"] --> OFF
+        IMP --> EXP
+        CLI --> IMP
+        SESS --> WORK["ui/stream.py<br/>live Link"]
+        WORK --> GUI["ui/gui.py<br/>3D + опыты + Import .bin"]
         GUI --> MODEL["model/<br/>Махони, покой, калибровки"]
-        GUI --> EXP["experiment/<br/>Calibrate / Throw / Pendulum"]
+        GUI --> EXP["experiment/<br/>Calibrate / Throw / Pendulum<br/>контроль активных датчиков"]
         EXP --> STORE["experiment/store.py<br/>reports/…"]
     end
 
@@ -68,9 +74,9 @@ flowchart TB
 | Слой | Путь | Отвечает за | Не содержит |
 |---|---|---|---|
 | Прошивка | `tensor-toss/` | железо, SPI/FIFO, время ESP32, бинарный поток, команды | физику тела и отчёты |
-| Транспорт/устройство | `host/tensor_toss/device/` | разбор пакетов, FIFO-кадров, времени, USB/UDP | GUI и расчёт паспорта |
+| Транспорт/устройство | `host/tensor_toss/device/` | разбор пакетов, FIFO-кадров, времени, USB/UDP, offline-`.bin` | GUI и расчёт паспорта |
 | Модель host | `host/tensor_toss/model/` | ориентация, покой, калибровки, 3D-алгоритмы | serial и файлы |
-| Опыты host | `host/tensor_toss/experiment/` | автоцикл, сессия, вызовы `body` | драйверы железа |
+| Опыты host | `host/tensor_toss/experiment/` | автоцикл, сессия, импорт `.bin`, вызовы `body` | драйверы железа |
 | Интерфейс | `host/tensor_toss/ui/`, `live.py` | CLI, Tkinter, 3D-вид, потоки | физику |
 | Офлайн-ядро | `body/` | вся идентификация и отчёты по уже синхронизированным данным | serial, GUI, порты, файлы сессии |
 
@@ -111,10 +117,10 @@ flowchart BT
 flowchart BT
     CFG["config.py"]
     CSV["io/csv.py"]
-    DEV["device/<br/>protocol · bmi160 · timing · transport<br/>→ link → session"]
+    DEV["device/<br/>protocol · bmi160 · timing · transport<br/>→ link → session · offline"]
     MOD["model/<br/>math3d · noise<br/>→ calibration · rest → attitude"]
-    EXP["experiment/<br/>store · controller"]
-    UI["ui/<br/>stream · frame_average · viewer3d · gui"]
+    EXP["experiment/<br/>store · controller · importer"]
+    UI["ui/<br/>stream · frame_average · viewer3d · gui · throw_viewer"]
     CLI["live.py"]
 
     EXP --> CFG
@@ -148,14 +154,15 @@ flowchart BT
 │       ├── packet_sink.h         интерфейс приёмника пакетов
 │       ├── bmi160/               драйвер + регистры + SensorConfig
 │       ├── recorder/             FIFO, очередь, задачи, start/stop
-│       ├── commands/             info/set/start/stop/diag/probe
+│       ├── commands/             info/set/start/stop/diag/test/probe/save/files/remove/dump
+│       ├── storage/              LocalStore: LittleFS-запись и выгрузка
 │       └── wifi/                 WifiUdp + UdpReply
 ├── host/tensor_toss/             приём и автоматизация
-│   ├── device/                   protocol, bmi160, timing, transport, link, session
+│   ├── device/                   protocol, bmi160, timing, transport, link, session, offline
 │   ├── model/                    math3d, noise, calibration, rest, attitude
-│   ├── experiment/               controller, store
+│   ├── experiment/               controller, store, importer, window_report
 │   ├── io/csv.py                 длинный CSV
-│   ├── ui/                       gui, stream, viewer3d, frame_average
+│   ├── ui/                       gui, stream, frame_average, viewer3d, throw_viewer (HTML)
 │   ├── config.py                 host-дефолты
 │   ├── live.py                   CLI
 │   ├── __main__.py               python -m tensor_toss
@@ -169,11 +176,34 @@ flowchart BT
 │   ├── simulation/flight.py
 │   ├── tests/test_body.py
 │   └── examples/                 demo.py, from_csv.py
-├── templates/                    experiment_log.csv, passport_schema.json
-├── personal_tech/                личный PDF/TeX план
-├── microcontroller/, get_info.py legacy-прототип
-└── reports/                      создаётся GUI (в .gitignore)
+├── measurements/                 исходные записи: A/ (2 броска + 2 маятника), reference/throw2.csv
+├── reports/                      A/passport/ (итоговый паспорт); сессии <YYYYMMDD_HHMMSS>/ создаются GUI/импортом и игнорируются git
+├── templates/                    experiment_log.csv, passport_schema.json, window_config.json
+└── personal_tech/                личный PDF/TeX план
 ```
+
+## Локальная запись без потока host
+
+```
+tensor-toss/LocalStore (LittleFS)  ── FILE_DUMP ──▶  host Link.download
+        ▲                                              │
+        │ save start (WiFi/USB) / кнопка GPIO0         ▼
+   Recorder (тот же поток START/DATA/STOP)      device/offline.py → Stream
+        ▲                                              │
+        │ CLI --flash-record (WiFi/USB) / кнопка GPIO0 ▼
+   CLI live.py ── --flash-get / --import ── experiment/importer.py
+                                                  → session/raw.csv / source.bin
+```
+
+При старте `LocalStore::start()` проверяет свободное место (`~1.08× + 8 КБ`
+запаса; при `fifo_time=1` учитывается кадр SENSORTIME) и создаёт следующий
+`rec_NNN.bin`; `send()` пишет в буфер 4 КБ и сбрасывает его в файл, а `stop()`
+дожидается очереди и `STOP`. `--flash-record` держит link открытым, шлёт
+`save start`/`save status`/`save stop` короткими командами по WiFi (или USB),
+поток данных пишется в LittleFS и не идёт через WiFi, а `dump` отдаёт чанки по
+960 Б в `FILE_DUMP`. Host собирает файл и прогоняет его через тот же
+`FifoParser`/`SensorClock`/`SequenceFilter`. Формат `FILE_DUMP` — в
+[DATA.md](DATA.md).
 
 ## Один отсчёт от датчика до паспорта
 
@@ -208,14 +238,18 @@ sequenceDiagram
 
 | Проблема | Механизм в проекте | Где код | Ограничение |
 |---|---|---|---|
-| Датчики не имеют общего провода времени | `SENSORTIME` 24 бита (25.6 кГц) привязывается к `esp_timer` через `tStartUs` | `device/timing.py` | опора на `tStartUs`, а не на середину чтения FIFO |
-| Переполнение 24-битного счётчика | развёртка по модулю $2^{24}$ в `SensorClock` | `device/timing.py` | опоздавшие пакеты не ломают состояние |
+| Датчики не имеют общего провода времени | `SENSORTIME` 24 бита (25.6 кГц) привязывается к `esp_timer` через `tStartUs`; прошивка перечитывает SENSORTIME/FIFO_LENGTH | `device/timing.py`, `Bmi160.cpp` | опора на `tStartUs`, а не на середину чтения FIFO |
+| Переполнение/выбросы 24-битного счётчика | развёртка по модулю $2^{24}$, скользящее окно 64 точки, отбраковка выбросов >5 мс, ресинхронизация после 3 согласованных | `device/timing.py` | опоздавшие пакеты не ломают состояние |
 | Уход часов датчика | онлайн-МНК наклона «тики → мкс» по парам `(SENSORTIME, tStartUs)` | `device/timing.py` | наклон ограничен 0.5–2 от номинала |
+| Порча FIFO на границах пакетов | `readFifo` читает только целые 13-байтовые кадры, `FIFO_LENGTH` — два одинаковых чтения | `Bmi160.cpp` | хвост остаётся до следующего опроса |
 | Пакет пришёл не по порядку | `Link` принимает опоздавшие в окне 4096 seq, дубликаты отбрасывает | `device/link.py` | нет повторной доставки реально потерянных пакетов |
 | Потери UDP | прошивка держит пакет в очереди и повторяет отправку; host делает `discover` при простое | `recorder.cpp`, `transport.py` | очередь 64 КБ ≈ 1.8 с при 800 Гц |
 | Обрыв USB/перезагрузка | `Link.stop/start_stream` повторяют команды, ждут `# ready`, пересоздают поток | `device/link.py` | старый пакет в полёте может быть потерян |
-| Датчик не отвечает | активная маска `sensorMask`, `active_mask`/`failed_mask` в `info` | `recorder.cpp`, `commands.cpp` | без активных датчиков запись невозможна |
-| Разные частоты/метки acc и gyro | `CaptureBuffer.flight` выравнивает по объединению метк, затем `flight_from_channels` интерполирует на общую сетку | `experiment/controller.py`, `body/io/csv.py` | линейная интерполяция сглаживает быстрые пики |
+| Датчик не отвечает при старте | активная маска `sensorMask`, `active_mask`/`failed_mask` в `info`; работают оставшиеся (в т.ч. 2 датчика) | `recorder.cpp`, `commands.cpp` | без активных датчиков запись невозможна |
+| Датчик умер во время сессии | прошивка отключает его после `kSensorFailMs`, host — после `DEFAULT_SENSOR_LOST_S`; событие `sensor_lost` | `recorder.cpp`, `experiment/controller.py` | последний активный датчик не отключается; данные до отказа остаются в `raw.csv` |
+| Разный набор датчиков в бросках | `Campaign.fit_shape` берёт пересечение `sensor_ids` всех окон (например, 3→2 после отказа) и считает по общим | `body/experiment/campaign.py` | третий датчик из старых бросков не используется; меньше избыточности |
+| Маятник измерен не тем датчиком, что задаёт B | `PendulumRecord.sensor_id` + поворот $C_i$ из `shape.sensors.rotations` переводят ось колебания в B | `body/experiment/campaign.py`, `controller.py` | нужна совместимость датчика с формой (его строка в общем наборе) |
+| Разные частоты/метки acc и gyro | `CaptureBuffer.flight` выравнивает по объединению метк, затем `flight_from_channels` интерполирует на общую сетку и берёт только активные датчики | `experiment/controller.py`, `body/io/csv.py` | линейная интерполяция сглаживает быстрые пики |
 
 > [!NOTE]
 > Подробные формулы времени и протокола — в [DATA.md](DATA.md) и
@@ -244,17 +278,19 @@ flowchart LR
 | бинарный поток | прошивка | host `device/` | [DATA.md](DATA.md) |
 | длинный CSV `t_us,sensor,…` | `live.py --csv`, GUI `raw.csv`, попытки | `body/io/csv.py` | [DATA.md](DATA.md) |
 | `events.jsonl`, `session.json` | `experiment/store.py` | человек/скрипты | [DATA.md](DATA.md) |
+| `rec_NNN.bin` | `tensor-toss/storage/local_store.cpp` (LittleFS) | `host/device/offline.py` через `FILE_DUMP` | [DATA.md](DATA.md) |
 | `calibration.json` | `Experiment._finish_calibration` | человек, следующие сессии (пока вручную) | [HOST.md](HOST.md) |
 | `attempts/*.json` | `Experiment` | человек/разбор | [HOST.md](HOST.md) |
 | `summary.json`, `summary.md` | `body/experiment/report.py` | человек, паспорт | [BODY.md](BODY.md) |
+| `passport.json`, `report.md`, `viewer.html` | `host/.../window_report.py` (`--analyze-windows`) | человек, 3D-просмотр | [HOST.md](HOST.md) |
 | `templates/passport_schema.json` | шаблон | ручное заполнение | [DATA.md](DATA.md) |
 
 ## Что и как проверяется
 
 | Команда | Что покрывает |
 |---|---|
-| `PYTHONPATH=. python3 body/tests/test_body.py` | алгебра `I`, Штейнер, форма `I`, ЦМ/`p_i`/`C_i`, общее ускорение, масштаб, трифиляр, крутильный эталон, 4+ оси маятника, сегментация, кампания, отчёт, CSV |
-| `PYTHONPATH=host:. python3 host/tests/test_host.py` | маска активных датчиков, `SensorClock`, фильтр `seq`, декодирование FIFO, полный GUI-сценарий на синтетике |
+| `PYTHONPATH=. python3 body/tests/test_body.py` | алгебра `I`, Штейнер, форма `I`, ЦМ/`p_i`/`C_i`, общее ускорение, масштаб, трифиляр, крутильный эталон, 4+ оси маятника, сегментация, кампания, отчёт, CSV, два датчика и отказ третьего (пересечение окон, ось маятника в S1) |
+| `PYTHONPATH=host:. python3 host/tests/test_host.py` | маска активных датчиков, `SensorClock` и выбросы, защита `dt`, фильтр `seq`, декодирование FIFO, полный GUI-сценарий на 2 датчиках, пропавший третий датчик и `sensor_lost`, предупреждение калибровки, импорт `.bin`, загрузка `FILE_DUMP`, CLI `--flash-record` (авто-стоп, повторная запись, Ctrl-C) и `--flash-remove`, офлайн-отчёт `passport.json`/`viewer.html` по окнам |
 | `PYTHONPATH=. python3 body/examples/demo.py` | синтетический полёт → форма → абсолютный паспорт |
 | `cd tensor-toss && pio run -e esp32dev` | сборка прошивки |
 

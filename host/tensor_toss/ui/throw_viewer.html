@@ -1,0 +1,1154 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VPV · 3D-модель тела</title>
+<style>
+  :root {
+    --bg: #0b1117;
+    --panel: #10171e;
+    --panel2: #141e27;
+    --line: #22313e;
+    --fg: #dbe4ec;
+    --muted: #8ea2b4;
+    --dim: #607486;
+    --teal: #2a9d8f;
+    --orange: #ee8a4e;
+    --good: #62c98a;
+    --warn: #e7b84b;
+    --bad: #e66b5b;
+    --blue: #66a9ff;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+    overflow: hidden;
+  }
+  button, select, input { font: inherit; }
+  button { color: inherit; }
+  .top {
+    height: 62px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 18px;
+    padding: 0 18px;
+    background: linear-gradient(180deg, #121c25, #0e161d);
+    border-bottom: 1px solid var(--line);
+  }
+  .eyebrow {
+    color: var(--teal);
+    font-size: 10px;
+    letter-spacing: .14em;
+    text-transform: uppercase;
+    font-weight: 700;
+  }
+  .top h1 { margin: 1px 0 0; font-size: 18px; font-weight: 650; letter-spacing: .01em; }
+  .chips { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+  .chip {
+    padding: 4px 9px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    color: var(--muted);
+    background: #0c141b;
+    white-space: nowrap;
+    font-size: 11px;
+  }
+  .chip b { color: var(--fg); font-weight: 600; }
+  main {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 390px;
+    height: calc(100vh - 62px);
+    min-height: 0;
+  }
+  .stage-panel {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    background: #0c1319;
+  }
+  .canvas-wrap {
+    position: relative;
+    flex: 1;
+    min-height: 300px;
+    overflow: hidden;
+  }
+  #view {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: grab;
+    touch-action: none;
+  }
+  #view.dragging { cursor: grabbing; }
+  .hud {
+    position: absolute;
+    top: 14px;
+    left: 14px;
+    padding: 9px 12px;
+    background: rgba(9, 15, 21, .78);
+    border: 1px solid rgba(57, 82, 101, .65);
+    border-radius: 9px;
+    backdrop-filter: blur(5px);
+    pointer-events: none;
+    max-width: calc(100% - 28px);
+  }
+  .hud-title { font-weight: 650; font-size: 14px; }
+  .hud-row { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; color: var(--muted); margin-top: 3px; font-variant-numeric: tabular-nums; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 650;
+    letter-spacing: .02em;
+    border: 1px solid currentColor;
+  }
+  .badge.ok { color: var(--good); background: rgba(98, 201, 138, .1); }
+  .badge.no { color: var(--bad); background: rgba(230, 107, 91, .11); }
+  .legend {
+    position: absolute;
+    left: 14px;
+    bottom: 12px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 11px;
+    max-width: calc(100% - 28px);
+    padding: 7px 10px;
+    background: rgba(9, 15, 21, .72);
+    border: 1px solid rgba(57, 82, 101, .42);
+    border-radius: 8px;
+    color: var(--muted);
+    font-size: 11px;
+    pointer-events: none;
+  }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+  .sw { display: inline-block; width: 14px; height: 3px; border-radius: 2px; background: currentColor; }
+  .hint {
+    position: absolute;
+    right: 14px;
+    top: 14px;
+    color: var(--dim);
+    font-size: 11px;
+    text-align: right;
+    pointer-events: none;
+    max-width: 250px;
+  }
+  .timeline-wrap {
+    padding: 8px 14px 10px;
+    border-top: 1px solid var(--line);
+    background: var(--panel);
+    flex: none;
+  }
+  .tl-head {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    color: var(--muted);
+    font-size: 11px;
+    margin-bottom: 3px;
+  }
+  .tl-legend { display: flex; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
+  .tl-legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+  .timeline {
+    position: relative;
+    height: 43px;
+    border-radius: 6px;
+    background: #0a1016;
+    border: 1px solid #1d2b37;
+    overflow: hidden;
+  }
+  .tl-tick {
+    position: absolute;
+    bottom: 2px;
+    transform: translateX(-50%);
+    color: var(--dim);
+    font-size: 10px;
+    pointer-events: none;
+    font-variant-numeric: tabular-nums;
+  }
+  .tl-grid {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    background: rgba(55, 77, 94, .28);
+    pointer-events: none;
+  }
+  .tl-rest {
+    position: absolute;
+    top: 30px;
+    height: 4px;
+    border-radius: 2px;
+    background: #607486;
+    opacity: .7;
+    pointer-events: none;
+  }
+  .tl-win {
+    position: absolute;
+    top: 11px;
+    height: 15px;
+    min-width: 4px;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 0;
+    cursor: pointer;
+    transition: filter .12s, transform .12s;
+  }
+  .tl-win.included { background: rgba(42, 157, 143, .64); border-color: rgba(105, 224, 207, .55); }
+  .tl-win.excluded { background: rgba(230, 107, 91, .35); border-color: rgba(230, 107, 91, .7); }
+  .tl-win:hover { filter: brightness(1.35); }
+  .tl-win.active { box-shadow: 0 0 0 2px #f4f7fa, 0 0 12px rgba(255,255,255,.28); z-index: 2; }
+  .tl-playhead {
+    position: absolute;
+    top: 5px;
+    bottom: 5px;
+    width: 2px;
+    margin-left: -1px;
+    background: #ffffff;
+    box-shadow: 0 0 8px rgba(255,255,255,.65);
+    pointer-events: none;
+    z-index: 3;
+  }
+  .transport {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 14px;
+    background: #0d151c;
+    border-top: 1px solid var(--line);
+    flex: none;
+  }
+  .btn {
+    border: 1px solid #2a3b4a;
+    background: #1a2834;
+    color: var(--fg);
+    border-radius: 7px;
+    padding: 6px 11px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background .12s, border-color .12s;
+  }
+  .btn:hover { background: #243747; border-color: #3c566b; }
+  .btn.primary { background: #1f6f67; border-color: #2f9388; color: #fff; min-width: 86px; font-weight: 600; }
+  .btn.primary:hover { background: #287f76; }
+  .btn.icon { padding: 6px 9px; }
+  .scrub { flex: 1; min-width: 80px; accent-color: var(--teal); }
+  .time-readout { color: var(--fg); font-variant-numeric: tabular-nums; min-width: 112px; text-align: right; font-size: 12px; }
+  .transport label { color: var(--muted); white-space: nowrap; display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
+  select {
+    background: #0b1218;
+    color: var(--fg);
+    border: 1px solid #2a3b4a;
+    border-radius: 6px;
+    padding: 5px 6px;
+  }
+  .toggles {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px 14px;
+    padding: 7px 14px 9px;
+    background: #0b1218;
+    border-top: 1px solid #182530;
+    color: var(--muted);
+    font-size: 11px;
+    flex: none;
+  }
+  .toggles label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
+  .toggles input { accent-color: var(--teal); margin: 0; }
+  .side {
+    overflow-y: auto;
+    background: var(--panel);
+    border-left: 1px solid var(--line);
+    padding: 12px;
+    min-height: 0;
+  }
+  .card {
+    background: var(--panel2);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 12px;
+    margin-bottom: 10px;
+  }
+  .card h2 {
+    margin: 0 0 8px;
+    font-size: 11px;
+    letter-spacing: .11em;
+    text-transform: uppercase;
+    color: var(--muted);
+    font-weight: 700;
+  }
+  .sel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+  .sel-title { font-size: 16px; font-weight: 650; }
+  .sel-time { color: var(--muted); font-size: 12px; margin-top: 1px; font-variant-numeric: tabular-nums; }
+  .sel-res { text-align: right; font-variant-numeric: tabular-nums; }
+  .sel-res b { display: block; font-size: 20px; line-height: 1.1; }
+  .sel-res small { color: var(--dim); font-size: 10px; }
+  .metrics {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+    margin-top: 10px;
+  }
+  .metric {
+    border: 1px solid #1f2d39;
+    background: #0f1820;
+    border-radius: 7px;
+    padding: 6px 8px;
+  }
+  .metric span { display: block; color: var(--dim); font-size: 10px; }
+  .metric b { font-weight: 600; font-variant-numeric: tabular-nums; font-size: 12px; }
+  .sel-note {
+    margin-top: 9px;
+    padding: 7px 9px;
+    border-left: 2px solid var(--warn);
+    background: rgba(231, 184, 75, .07);
+    color: #cfc3a2;
+    border-radius: 0 6px 6px 0;
+    font-size: 12px;
+  }
+  .sel-note.ok { border-left-color: var(--teal); background: rgba(42, 157, 143, .08); color: #b7d6d1; }
+  .model-line { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; border-bottom: 1px dashed rgba(50, 70, 86, .55); font-size: 12px; }
+  .model-line:last-child { border-bottom: 0; }
+  .model-line span { color: var(--muted); flex: none; }
+  .model-line b { font-weight: 500; text-align: right; font-variant-numeric: tabular-nums; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; line-height: 1.5; }
+  .matrix {
+    margin-top: 6px;
+    padding: 7px 9px;
+    background: #0c141b;
+    border: 1px solid #1e2d3a;
+    border-radius: 7px;
+    overflow-x: auto;
+    white-space: pre;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    color: #c8d5e0;
+  }
+  .model-note { margin-top: 8px; color: var(--dim); font-size: 11px; }
+  .windows-card { padding-bottom: 7px; }
+  #window-list { display: flex; flex-direction: column; gap: 4px; }
+  .win-item {
+    display: grid;
+    grid-template-columns: 24px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    text-align: left;
+    padding: 6px 7px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+    cursor: pointer;
+  }
+  .win-item:hover { background: #18242f; }
+  .win-item.active { background: #172a31; border-color: #2d6b65; }
+  .win-item.excluded .win-idx { color: var(--bad); border-color: rgba(230,107,91,.4); }
+  .win-idx {
+    display: grid;
+    place-items: center;
+    width: 23px;
+    height: 23px;
+    border-radius: 6px;
+    border: 1px solid #2d4355;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+  .win-item.included .win-idx { color: #7edccf; border-color: rgba(42,157,143,.55); }
+  .win-main { min-width: 0; }
+  .win-name { display: block; font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .win-sub { display: block; color: var(--dim); font-size: 10.5px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .win-right { text-align: right; font-variant-numeric: tabular-nums; }
+  .win-res { display: block; font-size: 12px; font-weight: 600; }
+  .win-res.good { color: var(--good); }
+  .win-res.warn { color: var(--warn); }
+  .win-res.bad { color: var(--bad); }
+  .win-badge { display: block; color: var(--dim); font-size: 9.5px; }
+  .win-item.excluded .win-badge { color: #c88a82; }
+  .src-note { color: var(--dim); font-size: 10.5px; padding: 2px 2px 6px; }
+  @media (max-width: 980px) {
+    body { overflow: auto; }
+    main { grid-template-columns: 1fr; height: auto; }
+    .stage-panel { height: 82vh; min-height: 560px; }
+    .side { border-left: 0; border-top: 1px solid var(--line); overflow: visible; }
+    .top { height: auto; min-height: 62px; padding: 8px 12px; flex-wrap: wrap; }
+    .chips { justify-content: flex-start; }
+  }
+</style>
+</head>
+<body>
+<header class="top">
+  <div>
+    <div class="eyebrow">VPV · паспорт твёрдого тела · 3D-просмотр</div>
+    <h1 id="title">—</h1>
+  </div>
+  <div class="chips" id="meta-chips"></div>
+</header>
+<main>
+  <section class="stage-panel">
+    <div class="canvas-wrap" id="canvas-wrap">
+      <canvas id="view"></canvas>
+      <div class="hud">
+        <div class="hud-title" id="hud-title">—</div>
+        <div class="hud-row">
+          <span id="hud-window-time">t = 0.000 с</span>
+          <span id="hud-omega">|ω| = 0.00 рад/с</span>
+          <span class="badge ok" id="hud-badge">в фите</span>
+        </div>
+      </div>
+      <div class="hint">ЛКМ — вращать камеру<br>колесо — масштаб<br>Пробел — пуск/пауза · ←/→ — окна</div>
+      <div class="legend">
+        <span><i class="sw" style="color:#2a9d8f"></i>S0 / оси B</span>
+        <span><i class="sw" style="color:#ee8a4e"></i>S1</span>
+        <span><i class="sw" style="color:#ff7373"></i>I₁</span>
+        <span><i class="sw" style="color:#ffd166"></i>I₂</span>
+        <span><i class="sw" style="color:#66d98a"></i>I₃</span>
+        <span><i class="sw" style="color:#ff9f1c"></i>ω</span>
+        <span><i class="sw" style="color:#4cc9f0"></i>L</span>
+        <span><i class="sw" style="color:#7c94ff"></i>эллипсоид инерции</span>
+      </div>
+    </div>
+    <div class="timeline-wrap">
+      <div class="tl-head">
+        <span>Вся запись · окна свободного полёта</span>
+        <span class="tl-legend">
+          <span><i style="background:#2a9d8f"></i>в фите</span>
+          <span><i style="background:#b45c50"></i>исключено</span>
+          <span><i style="background:#607486"></i>покой (gyro bias)</span>
+        </span>
+      </div>
+      <div class="timeline" id="timeline"></div>
+    </div>
+    <div class="transport">
+      <button class="btn icon" id="prev-win" title="Предыдущее окно (←)">◀</button>
+      <button class="btn primary" id="play-btn">⏸ Пауза</button>
+      <button class="btn icon" id="next-win" title="Следующее окно (→)">▶</button>
+      <input class="scrub" id="scrub" type="range" min="0" max="1" step="0.001" value="0" aria-label="Позиция в окне">
+      <span class="time-readout" id="time-readout">0.000 / 0.000 с</span>
+      <label>Скорость
+        <select id="speed">
+          <option value="0.1">0.1×</option>
+          <option value="0.25">0.25×</option>
+          <option value="0.5" selected>0.5×</option>
+          <option value="1">1×</option>
+          <option value="2">2×</option>
+        </select>
+      </label>
+      <label><input type="checkbox" id="loop" checked> цикл</label>
+      <button class="btn" id="reset-view" title="Сбросить камеру (R)">Сброс вида</button>
+    </div>
+    <div class="toggles" id="toggles"></div>
+  </section>
+  <aside class="side">
+    <section class="card" id="selected-card"></section>
+    <section class="card windows-card">
+      <h2>Окна бросков</h2>
+      <div class="src-note" id="window-note"></div>
+      <div id="window-list"></div>
+    </section>
+    <section class="card" id="summary-card">
+      <h2>Восстановленная модель · tr I = 1</h2>
+      <div id="summary-body"></div>
+    </section>
+  </aside>
+</main>
+<script id="throw-data" type="application/json">__THROW_DATA__</script>
+<script>
+(() => {
+  'use strict';
+
+  const DATA = JSON.parse(document.getElementById('throw-data').textContent);
+  const report = DATA.report;
+  const replay = DATA.replay.windows;
+  const windows = report.windows;
+  const body = report.fit.body;
+  const diag = report.fit.diagnostics;
+  const sensorIds = body.sensor_ids;
+
+  const $ = (id) => document.getElementById(id);
+  const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+  const fmt = (x, d = 3) => Number(x).toFixed(d);
+  const pct = (x) => x == null ? '—' : (100 * x).toFixed(2) + '%';
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
+  const vec = {
+    add: (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+    sub: (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]],
+    mul: (a, s) => [a[0] * s, a[1] * s, a[2] * s],
+    dot: (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2],
+    cross: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]],
+    norm: (a) => Math.hypot(a[0], a[1], a[2]),
+    unit: (a) => { const n = Math.hypot(a[0], a[1], a[2]); return n > 1e-12 ? [a[0] / n, a[1] / n, a[2] / n] : [0, 0, 0]; },
+  };
+
+  // Rotate a vector by quaternion (w, x, y, z): body orientation -> world.
+  function qrot(q, v) {
+    const [w, x, y, z] = q;
+    const [vx, vy, vz] = v;
+    const tx = 2 * (y * vz - z * vy);
+    const ty = 2 * (z * vx - x * vz);
+    const tz = 2 * (x * vy - y * vx);
+    return [
+      vx + w * tx + (y * tz - z * ty),
+      vy + w * ty + (z * tx - x * tz),
+      vz + w * tz + (x * ty - y * tx),
+    ];
+  }
+  // Row vector v (sensor/local frame) -> body frame B via C_i.
+  function rowVecMat(v, C) {
+    return [0, 1, 2].map((j) => v[0] * C[0][j] + v[1] * C[1][j] + v[2] * C[2][j]);
+  }
+  // Column vector in principal axes -> B via columns of U.
+  function matVecCols(U, v) {
+    return [0, 1, 2].map((r) => U[r][0] * v[0] + U[r][1] * v[1] + U[r][2] * v[2]);
+  }
+  function matVec(M, v) {
+    return [0, 1, 2].map((r) => M[r][0] * v[0] + M[r][1] * v[1] + M[r][2] * v[2]);
+  }
+
+  // Камера смотрит почти перпендикулярно базе S0–S1, чтобы датчики не
+  // накладывались друг на друга в проекции.
+  const CAM_DEFAULT = { az: 2.2, el: 0.42, zoom: 1.12 };
+  const state = {
+    wi: Math.max(0, windows.findIndex((w) => w.included)),
+    playing: true,
+    speed: 0.5,
+    loop: true,
+    phase: 0,
+    cam: { ...CAM_DEFAULT },
+    show: {
+      ellipsoid: true, principal: true, sensors: true, sensorAxes: true,
+      vectors: true, world: true, labels: true,
+    },
+  };
+
+  const ZERO = [0, 0, 0];
+  const SCENE_RADIUS = 0.162;
+  const FLOOR_Z = -0.145;
+  const GRID_EXTENT = 0.142;
+  const PRINCIPAL_LEN = 0.115;
+  const ELLIPSOID_RADIUS = 0.082;
+  const OMEGA_SCALE = 0.007;
+  const MOMENTUM_LEN = 0.100;
+  const SENSOR_HALF = [0.035, 0.022, 0.005];
+  const AXIS_COLORS = ['#ff6b6b', '#75df91', '#66a9ff'];
+  const PRINCIPAL_COLORS = ['#ff7373', '#ffd166', '#66d98a'];
+  const SUBSCRIPT = ['₁', '₂', '₃'];
+  const SENSOR_BASE = [[42, 157, 143], [238, 138, 78], [143, 108, 214], [214, 190, 92]];
+  const hx = SENSOR_HALF[0], hy = SENSOR_HALF[1], hz = SENSOR_HALF[2];
+  // Same vertex/face winding as host/tensor_toss/ui/viewer3d.py.
+  const BOX_VERTS = [
+    [-hx, -hy, -hz], [hx, -hy, -hz], [hx, hy, -hz], [-hx, hy, -hz],
+    [-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz],
+  ];
+  const BOX_FACES = [
+    { idx: [4, 5, 6, 7], n: [0, 0, 1] },
+    { idx: [0, 3, 2, 1], n: [0, 0, -1] },
+    { idx: [0, 1, 5, 4], n: [0, -1, 0] },
+    { idx: [3, 7, 6, 2], n: [0, 1, 0] },
+    { idx: [0, 4, 7, 3], n: [-1, 0, 0] },
+    { idx: [1, 2, 6, 5], n: [1, 0, 0] },
+  ];
+  const LIGHT = vec.unit([0.45, 0.25, 0.86]);
+
+  const canvas = $('view');
+  const ctx = canvas.getContext('2d');
+  const wrap = $('canvas-wrap');
+  let W = 800, H = 520, DPR = 1;
+
+  function resizeCanvas() {
+    const rect = wrap.getBoundingClientRect();
+    W = Math.max(300, Math.round(rect.width));
+    H = Math.max(260, Math.round(rect.height));
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+
+  function currentWindow() { return windows[state.wi]; }
+  function currentReplay() { return replay[state.wi]; }
+  function sampleDuration() { return Math.max(1e-6, currentWindow().duration_s); }
+
+  function frameAt(phase) {
+    const rw = currentReplay();
+    const ts = rw.t;
+    const p = clamp(phase, 0, ts[ts.length - 1]);
+    let lo = 0, hi = ts.length - 1;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (ts[mid] <= p) lo = mid; else hi = mid;
+    }
+    const k = (hi < ts.length && Math.abs(ts[hi] - p) < Math.abs(ts[lo] - p)) ? hi : lo;
+    return { q: rw.q[k], omega: rw.omega[k] };
+  }
+
+  function classifyResidual(r) {
+    if (r == null) return 'warn';
+    if (r <= 0.02) return 'good';
+    if (r <= 0.05) return 'warn';
+    return 'bad';
+  }
+
+  function shortLabel(label) {
+    const m = String(label).match(/(\d+)/);
+    if (/падени/i.test(label)) return 'П';
+    return m ? m[1] : String(label).slice(0, 2);
+  }
+
+  // ---- one-time UI construction ----------------------------------------
+  function buildHeader() {
+    document.title = `${report.title} · VPV 3D`;
+    $('title').textContent = report.title;
+    const s = report.source;
+    const chips = [
+      `<span class="chip">источник <b>${esc(s.csv)}</b></span>`,
+      `<span class="chip">датчики <b>${sensorIds.map((id) => 'S' + id).join(' + ')}</b></span>`,
+      `<span class="chip"><b>${fmt(s.duration_s, 2)}</b> с · <b>${fmt(s.sample_rate_hz, 0)}</b> Гц</span>`,
+      `<span class="chip">в фите <b>${report.fit.included_labels.length}</b> / ${windows.length} окон</span>`,
+    ];
+    $('meta-chips').innerHTML = chips.join('');
+    $('window-note').textContent = 'B — оси и начало S0. Кликните окно или блок на шкале времени.';
+  }
+
+  function buildToggles() {
+    const items = [
+      ['ellipsoid', 'Эллипсоид инерции'],
+      ['principal', 'Главные оси I₁ I₂ I₃'],
+      ['sensors', 'Корпуса датчиков'],
+      ['sensorAxes', 'Оси датчиков x/y/z'],
+      ['vectors', 'Векторы ω и L'],
+      ['world', 'Сетка и оси мира'],
+      ['labels', 'Подписи'],
+    ];
+    $('toggles').innerHTML = items.map(([key, label]) =>
+      `<label><input type="checkbox" data-toggle="${key}" ${state.show[key] ? 'checked' : ''}>${label}</label>`
+    ).join('');
+    $('toggles').querySelectorAll('input').forEach((el) => {
+      el.addEventListener('change', () => { state.show[el.dataset.toggle] = el.checked; });
+    });
+  }
+
+  function buildTimeline() {
+    const tl = $('timeline');
+    const t0 = report.source.t_start_s;
+    const t1 = report.source.t_end_s;
+    const span = Math.max(1e-9, t1 - t0);
+    const pos = (t) => 100 * (t - t0) / span;
+    const parts = [];
+    const tickStep = span > 12 ? 2 : (span > 5 ? 1 : 0.5);
+    for (let t = Math.floor(t0 / tickStep) * tickStep; t <= t1 + 1e-9; t += tickStep) {
+      const left = pos(t);
+      if (left > 97.8) continue;
+      const shift = left < 3 ? '0' : (left > 97 ? '-100%' : '-50%');
+      parts.push(`<span class="tl-grid" style="left:${left}%"></span>`);
+      parts.push(`<span class="tl-tick" style="left:${left}%;transform:translateX(${shift})">${fmt(t, 0)} с</span>`);
+    }
+    report.processing.rest_windows_s.forEach(([a, b], i) => {
+      parts.push(`<span class="tl-rest" style="left:${pos(a)}%;width:${Math.max(0.25, pos(b) - pos(a))}%" title="Покой ${fmt(a, 2)}–${fmt(b, 2)} с"></span>`);
+    });
+    windows.forEach((w, i) => {
+      const cls = w.included ? 'included' : 'excluded';
+      parts.push(
+        `<button class="tl-win ${cls}" data-i="${i}" style="left:${pos(w.start_s)}%;width:${Math.max(0.45, pos(w.end_s) - pos(w.start_s))}%" ` +
+        `title="${esc(w.label)} · ${fmt(w.start_s, 2)}–${fmt(w.end_s, 2)} с · невязка ${pct(w.shape_residual)}${w.included ? '' : ' · вне фита'}"></button>`
+      );
+    });
+    parts.push('<span class="tl-playhead" id="tl-playhead" style="left:0%"></span>');
+    tl.innerHTML = parts.join('');
+    tl.querySelectorAll('.tl-win').forEach((el) => {
+      el.addEventListener('click', () => selectWindow(Number(el.dataset.i), true));
+    });
+  }
+
+  function buildWindowList() {
+    const list = $('window-list');
+    list.innerHTML = windows.map((w, i) => {
+      const cls = w.included ? 'included' : 'excluded';
+      const rc = classifyResidual(w.shape_residual);
+      return `<button class="win-item ${cls}" data-i="${i}">
+        <span class="win-idx">${esc(shortLabel(w.label))}</span>
+        <span class="win-main">
+          <span class="win-name">${esc(w.label)}</span>
+          <span class="win-sub">${fmt(w.start_s, 2)}–${fmt(w.end_s, 2)} с · ${fmt(w.duration_s, 2)} с · ω̄ ${fmt(w.mean_omega_rad_s, 1)}</span>
+        </span>
+        <span class="win-right">
+          <span class="win-res ${rc}">${pct(w.shape_residual)}</span>
+          <span class="win-badge">${w.included ? 'в фите' : 'вне фита'}</span>
+        </span>
+      </button>`;
+    }).join('');
+    list.querySelectorAll('.win-item').forEach((el) => {
+      el.addEventListener('click', () => selectWindow(Number(el.dataset.i), true));
+    });
+  }
+
+  function fmtVec(v, d = 4) {
+    return '(' + v.map((x) => Number(x).toFixed(d)).join(', ') + ')';
+  }
+  function fmtMatrix(M, d = 4) {
+    return M.map((row) => '[ ' + row.map((x) => (x >= 0 ? '+' : '') + Number(x).toFixed(d)).join('  ') + ' ]').join('\n');
+  }
+
+  function buildSummary() {
+    const lines = [];
+    const moments = body.principal_moments_trace1;
+    const ratios = body.principal_moments_ratio_to_max;
+    lines.push(`<div class="model-line"><span>Главные моменты</span><b>${moments.map((x) => fmt(x, 4)).join(' : ')}</b></div>`);
+    lines.push(`<div class="model-line"><span>отношения к max</span><b>${ratios.map((x) => fmt(x, 3)).join(' : ')}</b></div>`);
+    lines.push(`<div class="model-line"><span>ЦМ в B</span><b>${fmtVec(body.cm_m, 4)} м</b></div>`);
+    lines.push(`<div class="model-line"><span>|c| от S0</span><b>${fmt(body.cm_distance_m, 4)} м</b></div>`);
+    lines.push(`<div class="matrix">${esc('I / tr I =\n' + fmtMatrix(body.inertia_trace1, 5))}</div>`);
+    for (const mount of body.relative_mounts) {
+      lines.push(`<div class="model-line"><span>S${mount.sensor_id} от S0</span><b>${fmtVec(mount.position_m, 4)} м · |p| ${fmt(mount.distance_m, 4)} м</b></div>`);
+      lines.push(`<div class="model-line"><span>Поворот B→S${mount.sensor_id}</span><b>${fmt(mount.rotation_from_B_deg, 1)}°</b></div>`);
+      lines.push(`<div class="model-line"><span>ось поворота в B</span><b>${fmtVec(mount.rotation_axis_in_B, 3)}</b></div>`);
+      if (mount.sensor_id === sensorIds[1]) {
+        lines.push(`<div class="matrix">${esc('C' + SUBSCRIPT[0] + ' (B→S' + mount.sensor_id + ') =\n' + fmtMatrix(mount.rotation_matrix_C, 4))}</div>`);
+      }
+    }
+    const rows = [
+      ['невязка формы', pct(diag.shape_residual)],
+      ['shape condition', fmt(diag.shape_condition, 2)],
+      ['geometry condition', fmt(diag.geometry_condition, 2)],
+      ['position residual', fmt(diag.position_residual, 3) + ' м/с²'],
+      ['CM residual', fmt(diag.cm_residual, 3) + ' м/с²'],
+      ['rotation residual', fmt(diag.rotation_residual, 3) + ' рад/с'],
+    ];
+    for (const [k, v] of rows) {
+      lines.push(`<div class="model-line"><span>${k}</span><b>${v}</b></div>`);
+    }
+    lines.push('<div class="model-note">Абсолютный масштаб в кг·м² не определён: свободный полёт даёт только I/tr I. Эллипсоид и оси привязаны к ЦМ; эллипсоид показан в условном масштабе.</div>');
+    $('summary-body').innerHTML = lines.join('');
+  }
+
+  function selectWindow(index, autoplay) {
+    state.wi = clamp(index, 0, windows.length - 1);
+    state.phase = 0;
+    state.playing = Boolean(autoplay);
+    $('scrub').value = 0;
+    document.querySelectorAll('.win-item').forEach((el, i) => el.classList.toggle('active', i === state.wi));
+    document.querySelectorAll('.tl-win').forEach((el, i) => el.classList.toggle('active', i === state.wi));
+    updatePlayButton();
+    renderSelectedCard();
+    updateHud();
+  }
+
+  function renderSelectedCard() {
+    const w = currentWindow();
+    const rc = classifyResidual(w.shape_residual);
+    const resColor = rc === 'good' ? 'var(--good)' : (rc === 'warn' ? 'var(--warn)' : 'var(--bad)');
+    const badge = w.included
+      ? '<span class="badge ok">в фите</span>'
+      : '<span class="badge no">вне фита</span>';
+    const note = w.note
+      ? `<div class="sel-note ${w.included ? 'ok' : ''}">${esc(w.note)}</div>`
+      : '';
+    $('selected-card').innerHTML = `
+      <div class="sel-head">
+        <div>
+          <div class="sel-title">${esc(w.label)}</div>
+          <div class="sel-time">${fmt(w.start_s, 2)}–${fmt(w.end_s, 2)} с · окно ${w.index + 1} из ${windows.length} ${badge}</div>
+        </div>
+        <div class="sel-res">
+          <b style="color:${resColor}">${pct(w.shape_residual)}</b>
+          <small>невязка формы к общему I</small>
+        </div>
+      </div>
+      <div class="metrics">
+        <div class="metric"><span>длительность</span><b>${fmt(w.duration_s, 3)} с</b></div>
+        <div class="metric"><span>среднее |ω|</span><b>${fmt(w.mean_omega_rad_s, 2)} рад/с</b></div>
+        <div class="metric"><span>максимум |ω|</span><b>${fmt(w.max_omega_rad_s, 2)} рад/с</b></div>
+      </div>
+      ${note}`;
+  }
+
+  function updatePlayButton() {
+    const b = $('play-btn');
+    b.textContent = state.playing ? '⏸ Пауза' : '▶ Пуск';
+  }
+
+  function updateHud() {
+    const w = currentWindow();
+    const frame = frameAt(state.phase);
+    const speed = vec.norm(frame.omega);
+    $('hud-title').textContent = w.label;
+    $('hud-window-time').textContent = `t = ${fmt(state.phase, 3)} с`;
+    $('hud-omega').textContent = `|ω| = ${fmt(speed, 2)} рад/с`;
+    const badge = $('hud-badge');
+    badge.textContent = w.included ? 'в фите' : 'вне фита';
+    badge.className = 'badge ' + (w.included ? 'ok' : 'no');
+    $('time-readout').textContent = `${fmt(state.phase, 3)} / ${fmt(sampleDuration(), 3)} с`;
+    const tl = $('tl-playhead');
+    if (tl) {
+      const span = Math.max(1e-9, report.source.t_end_s - report.source.t_start_s);
+      tl.style.left = (100 * (w.start_s + clamp(state.phase, 0, sampleDuration()) - report.source.t_start_s) / span) + '%';
+    }
+  }
+
+  // ---- 2D canvas projection of the 3D scene ---------------------------
+  function makeProjector() {
+    const { az, el, zoom } = state.cam;
+    const cam = [Math.cos(el) * Math.cos(az), Math.cos(el) * Math.sin(az), Math.sin(el)];
+    const fwd = cam.map((x) => -x);
+    const right = vec.unit(vec.cross(fwd, [0, 0, 1]));
+    const up = vec.cross(right, fwd);
+    const scale = Math.min(W, H) * 0.43 / SCENE_RADIUS * zoom;
+    const cx = W * 0.5, cy = H * 0.53;
+    return (p) => [
+      cx + scale * vec.dot(p, right),
+      cy - scale * vec.dot(p, up),
+      vec.dot(p, fwd),
+    ];
+  }
+
+  function strokePath3(points, color, width, alpha = 1, dash = null) {
+    if (points.length < 2) return;
+    const pr = points.map(project);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.lineJoin = 'round';
+    if (dash) ctx.setLineDash(dash);
+    ctx.beginPath();
+    ctx.moveTo(pr[0][0], pr[0][1]);
+    for (let i = 1; i < pr.length; i++) ctx.lineTo(pr[i][0], pr[i][1]);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function line3(a, b, color, width = 1.2, alpha = 1, dash = null) {
+    strokePath3([a, b], color, width, alpha, dash);
+  }
+
+  function arrow3(a, b, color, width = 2, alpha = 1, dash = null) {
+    const pa = project(a), pb = project(b);
+    const dx = pb[0] - pa[0], dy = pb[1] - pa[1];
+    if (Math.hypot(dx, dy) < 1.5) return;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = width;
+    ctx.lineCap = 'round';
+    if (dash) ctx.setLineDash(dash);
+    ctx.beginPath();
+    ctx.moveTo(pa[0], pa[1]);
+    ctx.lineTo(pb[0], pb[1]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    const ang = Math.atan2(dy, dx);
+    const hl = Math.max(7, 4 + width * 2.4);
+    ctx.beginPath();
+    ctx.moveTo(pb[0], pb[1]);
+    ctx.lineTo(pb[0] - hl * Math.cos(ang - 0.42), pb[1] - hl * Math.sin(ang - 0.42));
+    ctx.lineTo(pb[0] - hl * Math.cos(ang + 0.42), pb[1] - hl * Math.sin(ang + 0.42));
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function label3(p, text, color, dx = 7, dy = -5, font = '600 12px -apple-system, Segoe UI, sans-serif') {
+    if (!state.show.labels) return;
+    const s = project(p);
+    ctx.save();
+    ctx.font = font;
+    ctx.lineWidth = 3.5;
+    ctx.strokeStyle = 'rgba(7, 12, 17, 0.88)';
+    ctx.lineJoin = 'round';
+    ctx.strokeText(text, s[0] + dx, s[1] + dy);
+    ctx.fillStyle = color;
+    ctx.fillText(text, s[0] + dx, s[1] + dy);
+    ctx.restore();
+  }
+
+  let project = (p) => [0, 0, 0];
+
+  function drawWorld(q) {
+    // Floor grid in the inertial frame (orthographic projection).
+    const n = 4;
+    for (let i = -n; i <= n; i++) {
+      const t = GRID_EXTENT * i / n;
+      const edge = Math.abs(i) === n;
+      line3([t, -GRID_EXTENT, FLOOR_Z], [t, GRID_EXTENT, FLOOR_Z], '#456178', edge ? 1.2 : 1, edge ? 0.35 : 0.22);
+      line3([-GRID_EXTENT, t, FLOOR_Z], [GRID_EXTENT, t, FLOOR_Z], '#456178', edge ? 1.2 : 1, edge ? 0.35 : 0.22);
+    }
+    const axisLen = 0.083;
+    const worldCols = ['#c97878', '#71bd8e', '#7197d8'];
+    const names = ['X', 'Y', 'Z'];
+    for (let j = 0; j < 3; j++) {
+      const d = [0, 0, 0]; d[j] = axisLen;
+      arrow3(ZERO, d, worldCols[j], 1.3, 0.62);
+      label3(d, names[j], worldCols[j], 5, -3, '600 10px -apple-system, Segoe UI, sans-serif');
+    }
+  }
+
+  function drawEllipsoid(q) {
+    const moments = body.principal_moments_trace1;
+    const U = body.principal_axes_in_B;
+    const semi = moments.map((m) => 1 / Math.sqrt(Math.max(m, 1e-12)));
+    const maxSemi = Math.max(...semi);
+    const a = semi.map((s) => s / maxSemi * ELLIPSOID_RADIUS);
+    const toWorld = (lat, lon) => {
+      const cp = Math.cos(lat), sp = Math.sin(lat);
+      const pB = matVecCols(U, [
+        a[0] * cp * Math.cos(lon),
+        a[1] * cp * Math.sin(lon),
+        a[2] * sp,
+      ]);
+      return qrot(q, pB);
+    };
+    const color = 'rgba(124, 148, 255, 0.50)';
+    const seg = 36;
+    for (let ilat = 1; ilat < 5; ilat++) {
+      const lat = -Math.PI / 2 + ilat * Math.PI / 5;
+      const pts = [];
+      for (let k = 0; k <= seg; k++) pts.push(toWorld(lat, 2 * Math.PI * k / seg));
+      strokePath3(pts, color, 1.0, 0.62);
+    }
+    for (let ilon = 0; ilon < 10; ilon++) {
+      const lon = ilon * Math.PI / 5;
+      const pts = [];
+      for (let k = 0; k <= 24; k++) pts.push(toWorld(-Math.PI / 2 + Math.PI * k / 24, lon));
+      strokePath3(pts, color, 1.0, 0.48);
+    }
+  }
+
+  function drawSensors(q) {
+    const positions = body.sensor_positions_m;
+    const rotations = body.sensor_rotations_C;
+    const cm = body.cm_m;
+    const boxes = [];
+    for (let i = 0; i < sensorIds.length; i++) {
+      const C = rotations[i];
+      const centerB = vec.sub(positions[i], cm);
+      const base = SENSOR_BASE[i % SENSOR_BASE.length];
+      const centerW = qrot(q, centerB);
+      const vertsW = BOX_VERTS.map((v) => qrot(q, vec.add(centerB, rowVecMat(v, C))));
+      const faces = BOX_FACES.map((face) => {
+        const nW = qrot(q, rowVecMat(face.n, C));
+        const light = 0.48 + 0.52 * Math.max(0, vec.dot(nW, LIGHT));
+        const rgb = base.map((c) => Math.round(clamp(c * light, 0, 255)));
+        const pts = face.idx.map((vi) => project(vertsW[vi]));
+        const depth = pts.reduce((sum, p) => sum + p[2], 0) / pts.length;
+        return { pts, depth, fill: `rgb(${rgb[0]},${rgb[1]},${rgb[2]})` };
+      });
+      faces.sort((a, b) => b.depth - a.depth);
+      const localCenter = project(centerW);
+      boxes.push({ i, C, centerW, faces, labelPos: localCenter });
+    }
+    // Draw far boxes first.
+    boxes.sort((a, b) => b.labelPos[2] - a.labelPos[2]);
+    for (const box of boxes) {
+      for (const face of box.faces) {
+        ctx.beginPath();
+        ctx.moveTo(face.pts[0][0], face.pts[0][1]);
+        for (let k = 1; k < face.pts.length; k++) ctx.lineTo(face.pts[k][0], face.pts[k][1]);
+        ctx.closePath();
+        ctx.fillStyle = face.fill;
+        ctx.globalAlpha = 0.96;
+        ctx.fill();
+        ctx.globalAlpha = 0.9;
+        ctx.strokeStyle = '#091116';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+      if (state.show.sensorAxes) {
+        const axisLen = 0.034;
+        for (let j = 0; j < 3; j++) {
+          // Row j of C is the local sensor axis j expressed in B.
+          const dirW = qrot(q, box.C[j]);
+          arrow3(box.centerW, vec.add(box.centerW, vec.mul(dirW, axisLen)), AXIS_COLORS[j], 1.5, 0.95);
+        }
+      }
+      if (state.show.labels) {
+        label3(box.centerW, `S${sensorIds[box.i]}`, '#f1f5f8', 8, -7, '700 12px -apple-system, Segoe UI, sans-serif');
+      }
+    }
+  }
+
+  function drawPrincipalAxes(q) {
+    const U = body.principal_axes_in_B;
+    const moments = body.principal_moments_trace1;
+    for (let j = 0; j < 3; j++) {
+      const dirB = [U[0][j], U[1][j], U[2][j]];
+      const tip = qrot(q, vec.mul(dirB, PRINCIPAL_LEN));
+      arrow3(ZERO, tip, PRINCIPAL_COLORS[j], 2.6, 1);
+      label3(tip, `I${SUBSCRIPT[j]} · ${fmt(moments[j], 3)}`, PRINCIPAL_COLORS[j], 8, -5);
+    }
+  }
+
+  function drawVectors(q, omega) {
+    if (!state.show.vectors) return;
+    const wW = qrot(q, omega);
+    const wLen = vec.norm(wW);
+    if (wLen > 1e-6) {
+      const tip = vec.mul(wW, OMEGA_SCALE);
+      arrow3(ZERO, tip, '#ff9f1c', 2.7, 1);
+      label3(tip, 'ω', '#ffb347', 7, -5, '700 14px -apple-system, Segoe UI, sans-serif');
+    }
+    const Lb = matVec(body.inertia_trace1, omega);
+    const Ln = vec.norm(Lb);
+    if (Ln > 1e-9) {
+      const tip = qrot(q, vec.mul(Lb, MOMENTUM_LEN / Ln));
+      arrow3(ZERO, tip, '#4cc9f0', 2.7, 1);
+      label3(tip, 'L', '#62d2f4', 7, -5, '700 14px -apple-system, Segoe UI, sans-serif');
+    }
+  }
+
+  function drawScene() {
+    if (!W || !H) return;
+    // Background: subtle radial vignette.
+    const grad = ctx.createRadialGradient(W * 0.5, H * 0.46, 20, W * 0.5, H * 0.5, Math.max(W, H) * 0.72);
+    grad.addColorStop(0, '#101b24');
+    grad.addColorStop(0.56, '#0c141b');
+    grad.addColorStop(1, '#070c11');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+
+    project = makeProjector();
+    const frame = frameAt(state.phase);
+    const q = frame.q;
+
+    if (state.show.world) drawWorld(q);
+    if (state.show.ellipsoid) drawEllipsoid(q);
+    if (state.show.sensors) drawSensors(q);
+    if (state.show.principal) drawPrincipalAxes(q);
+    drawVectors(q, frame.omega);
+
+    // Center of mass marker sits at the world origin.
+    const c = project(ZERO);
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(c[0], c[1], 5, 0, 2 * Math.PI);
+    ctx.fillStyle = '#f4f1de';
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#071015';
+    ctx.stroke();
+    ctx.restore();
+    label3(ZERO, 'ЦМ', '#f4f1de', 8, 15);
+
+    // Small orientation hint in the corner.
+    ctx.save();
+    ctx.fillStyle = 'rgba(142, 162, 180, .72)';
+    ctx.font = '11px -apple-system, Segoe UI, sans-serif';
+    ctx.textAlign = 'right';
+    ctx.fillText('начальный кадр окна: B = мировые оси', W - 14, H - 14);
+    ctx.restore();
+  }
+
+  // ---- playback and interaction ---------------------------------------
+  let drag = null;
+  canvas.addEventListener('pointerdown', (ev) => {
+    drag = { x: ev.clientX, y: ev.clientY, az: state.cam.az, el: state.cam.el };
+    canvas.setPointerCapture(ev.pointerId);
+    canvas.classList.add('dragging');
+  });
+  canvas.addEventListener('pointermove', (ev) => {
+    if (!drag) return;
+    state.cam.az = drag.az - (ev.clientX - drag.x) * 0.008;
+    state.cam.el = clamp(drag.el + (ev.clientY - drag.y) * 0.008, -1.35, 1.35);
+  });
+  function stopDrag(ev) {
+    if (!drag) return;
+    drag = null;
+    canvas.classList.remove('dragging');
+    if (canvas.hasPointerCapture(ev.pointerId)) canvas.releasePointerCapture(ev.pointerId);
+  }
+  canvas.addEventListener('pointerup', stopDrag);
+  canvas.addEventListener('pointercancel', stopDrag);
+  canvas.addEventListener('wheel', (ev) => {
+    ev.preventDefault();
+    state.cam.zoom = clamp(state.cam.zoom * Math.exp(-ev.deltaY * 0.0011), 0.55, 2.8);
+  }, { passive: false });
+  canvas.addEventListener('dblclick', () => Object.assign(state.cam, CAM_DEFAULT));
+
+  $('play-btn').addEventListener('click', () => {
+    if (!state.playing && state.phase >= sampleDuration() - 1e-6) state.phase = 0;
+    state.playing = !state.playing;
+    updatePlayButton();
+  });
+  $('prev-win').addEventListener('click', () => selectWindow((state.wi - 1 + windows.length) % windows.length, true));
+  $('next-win').addEventListener('click', () => selectWindow((state.wi + 1) % windows.length, true));
+  $('scrub').addEventListener('input', () => {
+    state.phase = Number($('scrub').value) * sampleDuration();
+    state.playing = false;
+    updatePlayButton();
+    updateHud();
+  });
+  $('speed').addEventListener('change', () => { state.speed = Number($('speed').value); });
+  $('loop').addEventListener('change', () => { state.loop = $('loop').checked; });
+  $('reset-view').addEventListener('click', () => Object.assign(state.cam, CAM_DEFAULT));
+
+  window.addEventListener('keydown', (ev) => {
+    const tag = (ev.target && ev.target.tagName) || '';
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+    if (ev.code === 'Space') {
+      ev.preventDefault();
+      $('play-btn').click();
+    } else if (ev.code === 'ArrowLeft') {
+      ev.preventDefault();
+      $('prev-win').click();
+    } else if (ev.code === 'ArrowRight') {
+      ev.preventDefault();
+      $('next-win').click();
+    } else if (ev.key === 'r' || ev.key === 'R' || ev.key === 'к' || ev.key === 'К') {
+      Object.assign(state.cam, CAM_DEFAULT);
+    }
+  });
+
+  if (window.ResizeObserver) {
+    new ResizeObserver(resizeCanvas).observe(wrap);
+  } else {
+    window.addEventListener('resize', resizeCanvas);
+  }
+
+  let lastTs = null;
+  function tick(ts) {
+    if (lastTs == null) lastTs = ts;
+    const dt = Math.min(0.06, Math.max(0, (ts - lastTs) / 1000));
+    lastTs = ts;
+    if (state.playing && dt > 0) {
+      state.phase += dt * state.speed;
+      const dur = sampleDuration();
+      if (state.phase >= dur) {
+        if (state.loop) {
+          state.phase = state.phase % dur;
+        } else {
+          state.phase = dur;
+          state.playing = false;
+          updatePlayButton();
+        }
+      }
+      $('scrub').value = (state.phase / dur).toFixed(4);
+      updateHud();
+    }
+    drawScene();
+    requestAnimationFrame(tick);
+  }
+
+  // ---- boot ------------------------------------------------------------
+  buildHeader();
+  buildToggles();
+  buildTimeline();
+  buildWindowList();
+  buildSummary();
+  resizeCanvas();
+  selectWindow(state.wi, true);
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>

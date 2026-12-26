@@ -9,7 +9,7 @@
 
 ```text
 host/tensor_toss/
-├── config.py             дефолты отчётов/статики/поиска
+├── config.py             дефолты отчётов/статики/поиска/таймаута датчика/flash
 ├── live.py               CLI: живой вывод, --csv, --gui
 ├── __main__.py           python -m tensor_toss
 ├── device/
@@ -17,7 +17,8 @@ host/tensor_toss/
 │   ├── bmi160.py         FIFO-кадры → СИ
 │   ├── timing.py         SensorClock: SENSORTIME → общее время
 │   ├── transport.py      Serial / UDP, discovery, recover
-│   ├── link.py           команды, Stream, seq-фильтр, пакеты
+│   ├── link.py           команды (в т.ч. save/remove), Stream, seq, download
+│   ├── offline.py        разбор локального .bin тем же Stream
 │   └── session.py        контекст записи для CLI и GUI
 ├── model/
 │   ├── math3d.py         Vec3, Quat
@@ -27,12 +28,16 @@ host/tensor_toss/
 │   └── attitude.py       фильтр Махони, линейное ускорение
 ├── experiment/
 │   ├── controller.py     Experiment: автоцикл опытов
-│   └── store.py          ExperimentStore: reports/body/session
+│   ├── store.py          ExperimentStore: reports/<body>/<session>
+│   ├── importer.py       импорт .bin → новая сессия reports/<body>/<session>
+│   └── window_report.py  офлайн-паспорт по размеченным окнам + 3D HTML
 ├── io/csv.py             длинный CSV
 └── ui/
     ├── gui.py            Tkinter-окно
     ├── stream.py         фоновый поток приёма
-    ├── viewer3d.py       3D-отрисовка
+    ├── viewer3d.py       3D-отрисовка live-потока
+    ├── throw_viewer.py   вставка данных в шаблон офлайн-просмотра
+    ├── throw_viewer.html самодостаточный 3D-просмотр окон (Canvas)
     └── frame_average.py  среднее за кадр
 ```
 
@@ -41,10 +46,14 @@ flowchart LR
     CLI["live.py"] --> SESS["device/session.py"]
     SESS --> LINK["device/link.py"] --> TRANS["transport.py"]
     LINK --> STREAM["Stream<br/>FifoParser + SensorClock"]
+    OFFLINE["device/offline.py"] --> STREAM
+    CLI --> IMP["experiment/importer.py"] --> OFFLINE
+    IMP --> EXP
     SESS --> BATCH["batches"]
     BATCH --> CLI
     BATCH --> WORK["ui/stream.py"]
     WORK --> GUI["ui/gui.py"]
+    CLI -->|"--flash-record / --flash-get / --flash-remove"| LINK
     GUI --> MODEL["model/attitude.py"]
     GUI --> EXP["experiment/controller.py"]
     EXP --> STORE["experiment/store.py"]
@@ -75,11 +84,26 @@ PYTHONPATH=host python3 -m tensor_toss [опции]
 | `--csv PATH` | нет | писать длинный CSV |
 | `--refresh HZ` | `5.0` | частота обновления терминала |
 | `--gui` | выкл. | открыть Tkinter-окно |
+| `--flash-record [SECONDS]` | `30` при флаге | писать поток на flash ESP32, пока запущен CLI; Ctrl-C шлёт `save stop`; опционально авто-стоп через `1..30` с |
 | `--reports-dir DIR` | `reports` | корень отчётов GUI |
 | `--body-id ID` | `body` | идентификатор тела в пути отчётов |
+| `--flash-list` | — | показать `free=` и файлы локальной записи ESP32, выйти |
+| `--flash-get NAME` | — | скачать файл `NAME` из flash, импортировать в новую сессию, выйти |
+| `--flash-remove NAME` | — | удалить файл `NAME` из flash ESP32, выйти |
+| `--raw-out PATH` | — | вместе с `--flash-get` сохранить сырой `.bin` в `PATH` |
+| `--import PATH` | — | импортировать уже скачанный `.bin` в новую сессию, выйти |
+| `--analyze-windows CSV` | — | офлайн-фит размеченных окон из CSV и отчёт `passport.json`/`report.md`/`viewer.html`, выйти |
+| `--windows-config JSON` | — | конфиг окон и окон покоя для `--analyze-windows` |
+| `--out-dir DIR` | — | каталог артефактов для `--analyze-windows` |
 
 Если переданы `--odr`, `--acc-range` и т.п., host перед стартом потока
 отправляет `set …`; иначе используются настройки прошивки.
+`--flash-record`, `--flash-list`, `--flash-get`, `--flash-remove`, `--import`,
+`--analyze-windows` — взаимоисключающие команды: они не сочетаются с `--gui`,
+`--csv` и друг с другом (исключение — `--raw-out` только с `--flash-get`);
+для `--analyze-windows` обязательны `--windows-config` и `--out-dir`.
+`--flash-record` принимает опциональный аргумент `SECONDS` (`1..30`), без
+аргумента действует максимум `30` с.
 
 Примеры:
 
@@ -95,12 +119,149 @@ PYTHONPATH=host python3 -m tensor_toss --wifi --host 192.168.43.123
 
 # GUI с автоциклом опытов
 PYTHONPATH=host:. python3 -m tensor_toss --gui --reports-dir reports --body-id B
+
+# Локальная запись во flash по WiFi: пока CLI запущен, поток идёт в LittleFS;
+# Ctrl-C останавливает и сохраняет файл (по умолчанию максимум 30 с)
+PYTHONPATH=host:. python3 -m tensor_toss --flash-record --wifi --host 192.168.43.123
+PYTHONPATH=host:. python3 -m tensor_toss --flash-record 5 --wifi --host 192.168.43.123
+# То же по USB (без --wifi); повторный запуск даёт rec_002.bin без перезагрузки ESP32
+
+# Локальная запись из flash ESP32: список → скачать и импортировать / удалить
+PYTHONPATH=host:. python3 -m tensor_toss --flash-list --wifi --host 192.168.43.123
+PYTHONPATH=host:. python3 -m tensor_toss --flash-get rec_001.bin --raw-out rec_001.bin \
+  --wifi --host 192.168.43.123
+PYTHONPATH=host:. python3 -m tensor_toss --flash-remove rec_001.bin \
+  --wifi --host 192.168.43.123
+# Уже скачанный .bin (или файл, снятый другим способом)
+PYTHONPATH=host:. python3 -m tensor_toss --import rec_001.bin --body-id B
+
+# Офлайн-разбор размеченных окон CSV: паспорт + 3D-просмотр
+PYTHONPATH=host:. python3 -m tensor_toss --analyze-windows \
+  measurements/reference/throw2.csv \
+  --windows-config templates/window_config.json \
+  --out-dir /tmp/throw2_analysis
+# затем открыть /tmp/throw2_analysis/viewer.html в браузере
 ```
+
+Импортированная запись может содержать 2 датчика (в т.ч. с разреженными id):
+`raw.csv`, `summary.json` и `load_host_csv` используют реальные `sensor_ids`
+из `START`/`DATA`; отдельная настройка не нужна.
 
 Терминал печатает последние `acc`/`gyro` по активным датчикам, измеренную
 частоту, `lost` и `crc`. При простое печатает `# no data; reconnecting...`,
 после восстановления — `# stream resumed`. `Ctrl-C` корректно шлёт `stop` и
 печатает сводку `packets/dropped/duration/seq_lost/crc`.
+
+### Локальные записи ESP32: выгрузка и импорт
+
+```mermaid
+sequenceDiagram
+    participant CLI as host CLI / GUI Import
+    participant L as Link
+    participant E as ESP32 LocalStore
+    participant O as offline.py
+    participant S as Experiment/Store
+
+    CLI->>L: files
+    L->>E: files
+    E-->>L: OK free=… files=rec_001.bin:…
+    CLI->>L: download(rec_001.bin)
+    loop offset = 0, 960, …
+        L->>E: dump rec_001.bin offset length
+        E-->>L: FILE_DUMP(seq=offset, u32 offset + data) + CRC
+    end
+    L-->>CLI: .bin (проверка offset/размера, ретраи)
+    CLI->>O: iter_recording(.bin)
+    O-->>S: START/DATA/STOP → Stream/FifoParser/SensorClock
+    S-->>CLI: reports/<body>/<session>/raw.csv, source.bin, summary
+```
+
+- `--flash-record [SECONDS]` открывает link (по WiFi с `--wifi`/`--host`,
+  либо USB), шлёт `stop`, затем `save start N` (`N` по умолчанию и максимум
+  `30` с). Пока CLI запущен, он раз в 0.25 с опрашивает `save status` и
+  печатает прогресс; ESP32 пишет поток `START/DATA/STOP` в LittleFS, а по
+  WiFi идут только короткие команды/ответы — сами данные потоком не
+  передаются и не теряются при просадках WiFi. `Ctrl-C` отправляет
+  `save stop`, дожидается `OK saved` и печатает имя файла; без `Ctrl-C`
+  запись остановится сама через `SECONDS` (авто-стоп виден по
+  `saving=0`, `failed=1` — ошибка записи). Повторный запуск команды без
+  перезагрузки ESP32 создаёт следующий `rec_NNN.bin`.
+- `--flash-list` печатает `# free=N bytes` и строки `name<TAB>size`.
+- `--flash-get NAME` сначала шлёт `stop` (останавливает возможную живую
+  запись/поток на ESP32), запрашивает `files`, затем чанками по 960 байт
+  скачивает `NAME` во временный файл. Каждый чанк — отдельный `FILE_DUMP`;
+  при таймауте команда повторяется (0.25 с, общий таймаут 8 с), проверяются
+  `offset`, `seq`, длина и CRC. После выгрузки файл импортируется как
+  сессия с `source.kind="flash"`, `source.name=NAME`; `--raw-out PATH` ещё и
+  копирует исходный `.bin` в указанное место. При ошибке временный файл
+  удаляется, код возврата 1.
+- `--flash-remove NAME` шлёт `stop` и `remove NAME` по текущему link
+  (USB или WiFi), освобождая место в LittleFS.
+- `--import PATH` делает то же самое для уже лежащего `.bin`
+  (`source.kind="file"`). Импорт использует тот же `Stream` (`FifoParser` +
+  `SensorClock`) и `SequenceFilter`, что и live-поток, затем `Experiment.feed`
+  пишет `raw.csv`, `summary.json`, `summary.md` и копирует исходник в
+  `source.bin`. Опыты (`Throw`/`Pendulum`) при импорте не запускаются
+  автоматически: это офлайн-подготовка сессии, а не управление опытом.
+- В GUI кнопка `Import .bin` делает то же для выбранного файла и показывает
+  путь новой сессии в строке статуса; отдельных кнопок локальной записи во
+  flash в GUI нет — для этого используется CLI-режим `--flash-record`.
+- Для CLI-операций с ESP32 нужен свободный порт/канал: закрой GUI или
+  используй другой канал (`--wifi`); одновременные CLI и GUI на одном ESP32
+  будут перехватывать UDP-peer друг у друга.
+- Файл `source.bin`, `session.json.source`, события `recording_imported`/
+  `recording_decoded` и поля `raw_acc_norm_m_s2`/`warnings` — в
+  [DATA.md](DATA.md).
+
+### Офлайн-отчёт по окнам бросков и 3D-просмотр
+
+`--analyze-windows` берёт длинный CSV (`--csv`, `raw.csv` или
+`measurements/reference/throw2.csv`) и JSON-конфиг с вручную размеченными
+окнами:
+
+```json
+{
+  "title": "throw2 · окна свободного полёта",
+  "rest_windows_s": [[2.04, 2.32], [5.48, 5.81]],
+  "windows": [
+    {"label": "Бросок 2", "start_s": 2.69, "end_s": 3.09, "include": true},
+    {"label": "Бросок 4", "start_s": 6.38, "end_s": 6.94, "include": false,
+     "note": "низкая угловая скорость — исключено из фита"}
+  ]
+}
+```
+
+- `rest_windows_s` — окна покоя для медианной оценки `gyro_bias` (если пусто,
+  смещение gyro равно нулю); `acc_bias` принимается нулевым.
+- В фит `fit_flights` попадают только окна с `include: true`; остальные
+  остаются в отчёте и просмотрщике со своей невязкой формы относительно
+  общего $I/\operatorname{tr}I$ и примечанием.
+- `window_report.py` вызывает физику `body` (`load_host_csv`, `fit_flights`,
+  `shape_system`, `orientations`), не дублируя её в host. Для каждого окна
+  считается невязка системы $R(t)I\omega=L_0$ и сохраняются кадры
+  кватернионов (w,x,y,z) и $\omega_B$ (до `MAX_REPLAY_FRAMES=600`).
+- Артефакты в `--out-dir`: `passport.json` (`vpv.window_analysis.v1`: источник
+  и SHA-256, калибровка, окна, тензор, главные оси/моменты, ЦМ, `p_i`, `C_i`,
+  диагностика, ограничения), `report.md` (таблицы и формулы),
+  `config.json` (копия использованной разметки) и `viewer.html` —
+  самодостаточный файл без сети и CDN. Пример конфига —
+  `templates/window_config.json`.
+
+Что умеет `viewer.html`:
+
+| Элемент | Что показывает |
+|---|---|
+| шкала времени и список окон | все окна бросков (зелёные — в фите, красные — исключены), клик переключает окно |
+| 3D-сцена | корпуса S0/S1 с измеренными $p_i$ и $C_i$, ЦМ, главные оси $I_1,I_2,I_3$, эллипсоид инерции $x^T I x=1$ (условный масштаб), мировые оси и сетка |
+| векторы | $\omega$ (оранжевый) и $L=R\,I\omega$ (голубой); в свободном полёте $L$ почти неподвижен в инерциальной системе |
+| воспроизведение | пуск/пауза, скорость 0.1–2×, скраббер, цикл; камера вращается мышью, масштаб — колесом, `R`/двойной клик — сброс |
+| переключатели | эллипсоид, главные оси, корпуса, оси датчиков, векторы, сетка мира, подписи |
+
+> [!NOTE]
+> Ориентация в каждом окне интегрируется от его начала (начальный кадр
+> совпадает с B), поэтому yaw не привязан к внешней системе. Абсолютный
+> масштаб $I$ в кг·м² свободный полёт не даёт — это по-прежнему задача
+> маятника/трифиляра/крутильного эталона.
 
 ## GUI
 
@@ -112,7 +273,7 @@ PYTHONPATH=host:. python3 -m tensor_toss --gui --reports-dir reports --body-id B
 
 | Элемент | Что делает |
 |---|---|
-| `Sensor: S0/S1/S2` | выбрать датчик для 3D-вида; недоступные (не в маске) отключены |
+| `Sensor: S0/S1/S2` | выбрать датчик для 3D-вида; отсутствующие в маске или потерянные (`sensor_lost`) отключены |
 | `Calibrate (gravity down)` | калибровка выбранного датчика для визуализации: наклон по гравитации |
 | `Calibrate body (flat)` | запомнить текущую позу как «тело плашмя на столе» |
 | `Mass, kg` | масса тела для маятника/паспорта |
@@ -121,16 +282,28 @@ PYTHONPATH=host:. python3 -m tensor_toss --gui --reports-dir reports --body-id B
 | `Throw` | вооружить захват броска |
 | `Pendulum` | вооружить захват колебаний маятника |
 | `Reset campaign` | очистить накопленные броски/маятники/калибровку (файлы остаются) |
+| `Import .bin` | выбрать скачанный `.bin` и импортировать его в новую сессию (тот же конвейер, что `--import`) |
 | Правая панель | `acc/gyro`, `rest`, система `sensor/body (flat)`, линейное ускорение за кадр, углы, кватернион |
 | 3D-вид | плата, оси, гравитация `g`, стрелка `a`; мышь вращает камеру |
+
+> [!NOTE]
+> Локальная запись во flash запускается не из GUI, а CLI-режимом
+> `--flash-record` (по USB или WiFi): см. раздел «Локальные записи ESP32»
+> ниже. GUI и CLI нельзя использовать одновременно на одном ESP32.
 
 > [!WARNING]
 > Это две разные калибровки:
 > - **Calibrate (gravity down) / Calibrate body (flat)** — только для
 >   выбранного датчика и 3D-визуализации;
 > - **Calibrate static** — для автоцикла опытов: считает смещения всех
->   активных датчиков и сохраняет их в `calibration.json`, после чего они
->   вычитаются из бросков и маятника.
+>   активных датчиков (если один не прислал данных за окно, он исключается с
+>   событием `sensor_lost`, остальные калибруются) и сохраняет их в
+>   `calibration.json`, после чего они вычитаются из бросков и маятника.
+>   Дополнительно для каждого датчика пишется сырой `raw_acc_norm_m_s2`
+>   (норма среднего `acc` в покое); если она отличается от $g$ больше чем на
+>   `RAW_GRAVITY_WARN_M_S2 = 0.20` м/с², в `warnings` и строке статуса
+>   появляется предупреждение. Это не исправляет масштаб/поперечное смещение —
+>   одной позы для этого мало.
 
 ## Поток данных host
 
@@ -156,6 +329,9 @@ sequenceDiagram
   `status`, `batch`, `error`, `done`.
 - GUI обрабатывает очередь в главном потоке (`_pump` каждые 30 мс); все записи
   в файлы идут из главного потока.
+- CLI-режим `--flash-record` использует тот же `Link` (`save_start`,
+  `save_status`, `save_stop`), но не запускает `Stream`/live-поток: пакеты
+  пишет сам ESP32 в LittleFS.
 - `FrameAverage` интегрирует линейное ускорение трапециями по реальным меткам
   времени и отдаёт среднее за прошедший кадр — частота кадров не фиксирована.
 
@@ -173,10 +349,20 @@ sequenceDiagram
 | Шаг | Что делает |
 |---|---|
 | развёртка | 24-битный SENSORTIME → непрерывный счётчик по модулю $2^{24}$ |
-| опоздавший пакет | если шаг назад ≥ половины диапазона — не меняет состояние, помечается `fresh=False` |
-| онлайн-наклон | МНК по парам `(unwrapped, anchor_us)`; наклон ограничен 0.5–2 от номинала 39.0625 мкс/тик |
+| окно | последние `FIT_WINDOW = 64` хороших пар `(unwrapped, anchor_us)` |
+| онлайн-наклон | МНК по окну; наклон ограничен 0.5–2 от номинала 39.0625 мкс/тик; выбросы в окно не попадают |
 | привязка | последняя выборка пакета = `tStartUs`; предыдущие отстоят на `ticks_per_sample * slope` |
+| выброс вперёд | `abs(anchor - predicted) > MAX_RESIDUAL_US = 5 мс` → `outliers++`, время по `anchor_us`, модель не меняется |
+| назад/повтор | SENSORTIME меньше/равен последнему: если `anchor_us` совпадает с моделью (реально опоздавший пакет) — вернуть его старую метку; иначе выброс/сброс → `outliers++`, время по `anchor_us` |
+| ресинхронизация | после `RESYNC_CONSECUTIVE = 3` согласованных выбросов подряд (новый наклон совпадает со старым) окно и модель пересобираются на новой шкале |
 | fallback | если `sensorTime=0` — шаг по номинальному ODR |
+
+> [!NOTE]
+> В реальных логах S1/S2 каждый 17-й пакет давал `SENSORTIME` на ~256 тиков
+> меньше (≈−10 мс). Новый `SensorClock` распознаёт такой backward-выброс по
+> расхождению с `anchor_us` и ставит метку по `esp_timer`, не ломая
+> монотонность и наклон. Прошивка дополнительно защищает чтение SENSORTIME
+> и FIFO (см. [FIRMWARE.md](FIRMWARE.md)).
 
 ### `Link` и `seq`
 
@@ -299,9 +485,9 @@ stateDiagram-v2
 
 | Кнопка | Что собирает | Условие завершения | Результат |
 |---|---|---|---|
-| `Calibrate static` | все активные датчики | `duration_s >= 1.0` | средние/СКО по окну; если шум в пределах `limits_for_odr`, сохраняет смещения |
-| `Throw` | все активные датчики | `search_flight` вернул `done` | окно полёта, `throw_XXX_*`, пересчёт формы |
-| `Pendulum` | все активные датчики | `search_oscillation` вернул `done` | окно колебаний, `pendulum_XXX_*`, пересчёт масштаба |
+| `Calibrate static` | все живые активные датчики | `duration_s >= 1.0` | средние/СКО по окну; если шум в пределах `limits_for_odr`, сохраняет смещения |
+| `Throw` | все живые активные датчики (минимум 1) | `search_flight` вернул `done` | окно полёта, `throw_XXX_*`, пересчёт формы |
+| `Pendulum` | все живые активные датчики (минимум 1) | `search_oscillation` вернул `done` | окно колебаний, `pendulum_XXX_*`, пересчёт масштаба |
 | `Reset campaign` | — | сразу | очищает `Campaign`, смещения, отчёты; `raw.csv` не удаляет |
 
 ### Как устроен захват
@@ -320,9 +506,47 @@ stateDiagram-v2
 
 > [!IMPORTANT]
 > Для маятника `Experiment._finish_pendulum` фитирует
-> `fit_oscillation(cal_window.t, cal_window.gyro[0])`, то есть гироскоп
-> **первого активного датчика** (строка 0). Если ось маятника не видна этим
-> датчиком или он один из разреженного набора — учитывай это.
+> `fit_oscillation(cal_window.t, cal_window.gyro[0])` — гироскоп первого
+> живого активного датчика в окне, — но сохраняет его `sensor_id` в
+> `PendulumRecord`. При пересчёте масштаба `Campaign.fit_absolute` переводит
+> ось из осей этого датчика в `B` через $C_i$ из формы, поэтому маятник можно
+> снять вторым датчиком (например, если первый отказал) без ручной поправки.
+> Если датчика нет в общем наборе формы, появится понятная ошибка вместо
+> молчаливо неверного масштаба.
+
+### Работа с двумя датчиками и отказом датчика
+
+```mermaid
+flowchart LR
+    ST["START: sensorMask"] --> LIVE["Experiment.sensor_ids"]
+    LIVE --> NW{"нет данных > sensor_lost_s?"}
+    NW -->|нет| CAP["CaptureBuffer.flight(активные id)"]
+    NW -->|да| DROP["_mark_sensors_lost:<br/>sensor_lost, sensor_ids -= sid"]
+    DROP --> CAP
+    CAP --> SEG["Calibrate / Throw / Pendulum"]
+    SEG --> CAMP["Campaign: пересечение<br/>sensor_ids всех бросков"]
+    CAMP --> REP["summary.json / .md"]
+```
+
+- Прошивка уже исключает датчик, не ответивший при старте, из `sensorMask`
+  (например, при `S2` без ответа `sensor_count=2`, `sensor_mask=0x03`).
+  Host получает `sensor_ids=(0,1)` и работает с ними без настройки.
+- Если датчик был объявлен активным, но замолчал, `Experiment.feed` ведёт
+  `_last_seen_us` и через `DEFAULT_SENSOR_LOST_S = 1.0` с (поле
+  `ExperimentConfig.sensor_lost_s`) исключает его, пишет событие
+  `sensor_lost` (`sensors`, `remaining`, `reason`, `stream_time_us`) и
+  обновляет `summary.json`. Длинная общая пауза потока (например, разрыв
+  записи) не считается отказом одного датчика: шкала liveness сдвигается.
+- `CaptureBuffer.flight(required_ids=...)` берёт **только** активные id;
+  сырые данные потерянного датчика до отказа остаются в `raw.csv`.
+  Калибровка и последующие броски/маятники идут по оставшимся; форма
+  считается по пересечению наборов датчиков всех бросков (см.
+  [BODY.md](BODY.md)). В GUI радио-кнопки потерянных датчиков гаснут.
+- При двух исправных датчиках (штатный сценарий, если третий отсутствует)
+  форма, ЦМ, относительное положение/поворот второй платы и абсолютный
+  масштаб восстанавливаются полностью; третий датчик давал бы только
+  избыточность/контроль невязок. Подробнее — [THEORY.md](THEORY.md) и
+  [BODY.md](BODY.md).
 
 ### Пороги сегментации (по умолчанию)
 
@@ -354,6 +578,8 @@ stateDiagram-v2
 | `attempts/throw_XXX_{capture,window}.csv`, `.json` | после броска |
 | `attempts/pendulum_XXX_{capture,window}.csv`, `.json` | после маятника |
 | `summary.json`, `summary.md` | после каждого изменения кампании |
+| `source.bin`, `session.json.source` | при импорте локальной записи (`--import`, `--flash-get`, GUI `Import .bin`) |
+| события `recording_imported`/`recording_decoded` | при импорте: параметры источника, число samples/packets, длительность, потери/CRC |
 
 Структура полей — в [DATA.md](DATA.md).
 
@@ -367,12 +593,25 @@ PYTHONPATH=host:. python3 host/tests/test_host.py
 |---|---|
 | `test_protocol_mask` | `StartPayload`, маску, fallback старой прошивки |
 | `test_sensor_clock` | привязку, опоздавшие пакеты, переполнение 24 бит |
+| `test_sensor_clock_outliers`, `test_sensor_clock_real_torn_pattern`, `test_sensor_clock_backward_reset` | выбросы SENSORTIME, паттерн «каждый 17-й пакет −256 тиков», сброс счётчика и ресинхронизация |
+| `test_attitude_time_guard` | защита Махони/оценщика от скачков и разрывов `dt` (нет «раскрутки») |
 | `test_link_sequence_filter` | дубликаты, пропуски, опоздавшие seq |
+| `test_link_command_diagnostics` | склейка длинных текстовых ответов устройства (диагностика) |
 | `test_stream_decoding` | FIFO-кадр → СИ, маску датчиков |
-| `test_experiment_workflow` | полный синтетический сценарий: калибровка → бросок → маятник → файлы → отчёт |
+| `test_experiment_workflow` | полный синтетический сценарий на 2 датчиках: калибровка → бросок → маятник → файлы → отчёт |
+| `test_two_sensors_with_missing_third` | прошивка объявила 3 датчика, третий молчит: `sensor_lost`, калибровка и бросок на оставшихся 2 |
+| `test_calibration_warning` | предупреждение при сырой норме ускорения, далёкой от $g$ |
+| `test_recording_import` | `iter_recording`/`import_recording`: `raw.csv`, `source.bin`, `session.json.source`, события |
+| `test_flash_download` | `files`, повтор потерянного `FILE_DUMP`, сборка чанков, ошибка отсутствующего файла |
+| `test_flash_link_commands` | `Link`: `save start/status/stop`, `failed`, `dropped/enqueued`, `remove` |
+| `test_flash_record_cli` | `--flash-record`: запись до авто-стопа, повторный запуск → `rec_002.bin`, Ctrl-C → `save stop`, `--flash-remove`, валидация флагов |
+| `test_window_report_export` | синтетические 2 окна → `passport.json`/`report.md`/`viewer.html`, `include=false`, валидация конфига и CLI |
 
 > [!WARNING]
 > Host пока не делает: 6-позиционную калибровку acc, оценку временных
 > сдвигов датчиков, повторную доставку потерянных UDP-пакетов, загрузку
 > `calibration.json` из прошлой сессии, клиппинг-флаги, bootstrap/доверительные
-> интервалы.
+> интервалы. Управление локальной записью во flash — только CLI-режим
+> `--flash-record [SECONDS]` (по WiFi/USB, стоп по Ctrl-C или авто-стоп до
+> 30 с); GUI-кнопок записи во flash нет. Импорт не запускает сегментацию
+> опытов автоматически — для этого есть `body`/GUI-сценарий.

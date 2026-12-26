@@ -5,20 +5,33 @@ Run from repository root:
 """
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import struct
 import tempfile
+import time
 from pathlib import Path
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from body import simulate_flight
+from body import load_host_csv, simulate_flight, write_host_csv
+from tensor_toss import live
 from tensor_toss.device import protocol
 from tensor_toss.device.bmi160 import FifoParser
-from tensor_toss.device.link import Link, Stream
-from tensor_toss.device.timing import SensorClock
-from tensor_toss.device.transport import Transport
+from tensor_toss.device.link import Link, SequenceFilter, Stream
+from tensor_toss.device.offline import RecordingState, iter_recording
+from tensor_toss.device.timing import SENSOR_TIME_TICK_US, SensorClock
+from tensor_toss.device.transport import LinkError, Transport
 from tensor_toss.experiment import Experiment, ExperimentConfig
+from tensor_toss.experiment.importer import import_recording
+from tensor_toss.experiment.window_report import (
+    build_window_report,
+    load_window_config,
+    write_window_report,
+)
+from tensor_toss.model.attitude import AttitudeEstimator
 
 
 class _DummyTransport(Transport):
@@ -100,22 +113,563 @@ def test_sensor_clock():
     assert after[0] > 1_000_000.0
 
 
+def test_sensor_clock_outliers():
+    clock = SensorClock(800.0)
+    raw = 10_000
+    anchor = 1_000_000.0
+    last_anchor = anchor
+    for _ in range(40):
+        raw = (raw + 512) & 0xFFFFFF
+        anchor += 20_000.0
+        last_anchor = clock.sample_times_us(raw, 16, anchor)[-1]
+    assert abs(clock._slope - SENSOR_TIME_TICK_US) < 1e-6
+
+    # Torn SENSORTIME read (+65536 ticks) must not poison slope or timestamps.
+    true_raw = (raw + 512) & 0xFFFFFF
+    anchor += 20_000.0
+    bad = (true_raw + 65536) & 0xFFFFFF
+    times = clock.sample_times_us(bad, 16, anchor)
+    assert abs(times[-1] - anchor) < 1e-6
+    assert clock.outliers == 1
+    raw = true_raw
+
+    # Next valid packet re-locks and keeps the nominal slope.
+    raw = (raw + 512) & 0xFFFFFF
+    anchor += 20_000.0
+    times = clock.sample_times_us(raw, 16, anchor)
+    assert abs(times[-1] - anchor) < 1.0
+    assert abs(clock._slope - SENSOR_TIME_TICK_US) < 1e-3
+    assert abs((times[-1] - last_anchor) - 40_000.0) < 2.0
+    last_anchor = times[-1]
+
+    # Stale/duplicate timestamp falls back to esp_timer, next good advances.
+    anchor += 20_000.0
+    stale = clock.sample_times_us(raw, 16, anchor)
+    assert abs(stale[-1] - anchor) < 1e-6
+    assert clock.outliers == 2
+    raw = (raw + 512) & 0xFFFFFF
+    anchor += 20_000.0
+    good = clock.sample_times_us(raw, 16, anchor)
+    assert abs(good[-1] - anchor) < 1.0
+
+    # A real counter reset (consistent new scale) resynchronizes.
+    raw = 2_000_000
+    for k in range(3):
+        anchor += 20_000.0
+        raw += 512
+        times = clock.sample_times_us(raw, 16, anchor)
+    assert abs(times[-1] - anchor) < 1e-6
+    anchor += 20_000.0
+    raw += 512
+    resynced = clock.sample_times_us(raw, 16, anchor)
+    assert abs(resynced[-1] - anchor) < 1.0
+    assert abs((resynced[-1] - times[-1]) - 20_000.0) < 2.0
+
+
+def test_sensor_clock_real_torn_pattern():
+    """Every 17th packet has SENSORTIME read 256 ticks early (as in real logs)."""
+    clock = SensorClock(800.0)
+    raw = 5_000_000
+    anchor = 2_000_000.0
+    previous = None
+    outliers = 0
+    for k in range(17 * 20):
+        true_raw = (raw + k * 512) & 0xFFFFFF
+        t_anchor = anchor + k * 20_000.0
+        if k % 17 == 16:
+            reported = (true_raw - 256) & 0xFFFFFF
+            outliers += 1
+        else:
+            reported = true_raw
+        times = clock.sample_times_us(reported, 16, t_anchor)
+        assert np.all(np.diff(times) > 0)
+        latest = times[-1]
+        if k % 17 == 16:
+            assert abs(latest - t_anchor) < 1e-6
+        else:
+            assert abs(latest - t_anchor) < 1.0
+        if previous is not None:
+            assert 19000.0 < latest - previous < 21000.0, (k, latest - previous)
+        previous = latest
+    assert clock.outliers == outliers
+    assert abs(clock._slope - SENSOR_TIME_TICK_US) < 1e-3
+
+
+def test_sensor_clock_backward_reset():
+    clock = SensorClock(800.0)
+    raw = 5_000_000
+    anchor = 1_000_000.0
+    for k in range(100):
+        anchor += 20_000.0
+        clock.sample_times_us((raw + k * 512) & 0xFFFFFF, 16, anchor)
+    # Sensor SENSORTIME restarted low and keeps advancing at the same ODR.
+    clock_base = 100_000
+    previous = anchor
+    for k in range(8):
+        anchor += 20_000.0
+        times = clock.sample_times_us(
+            (clock_base + k * 512) & 0xFFFFFF, 16, anchor,
+        )
+        latest = times[-1]
+        assert abs(latest - anchor) < 1.0, k
+        assert 19000.0 < latest - previous < 21000.0, k
+        previous = latest
+    assert clock.outliers >= 3
+
+
+def test_attitude_time_guard():
+    est = AttitudeEstimator(800.0)
+    acc = (0.0, 0.0, 9.80665)
+    gyro = (0.0, 0.0, 0.0)
+    t = 0
+    for _ in range(600):
+        est.update(t, acc, gyro)
+        t += 1250
+    assert est.calibrate()
+
+    # One huge forward timestamp jump must not rotate the quaternion.
+    t_big = t + 100_000_000
+    est.update(t_big, acc, (0.0, 0.0, 1.0))
+    q = est.q
+    norm = (q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z) ** 0.5
+    assert abs(norm - 1.0) < 1e-9
+    assert abs(q.w) > 0.999999
+    # Returning to the normal timeline must recover instead of freezing.
+    est.update(t, acc, gyro)
+    t += 1250
+    est.update(t, acc, gyro)
+    assert est._prev_t_us == float(t)
+
+
+def _packet_bytes(ptype: int, sensor: int, seq: int, t0: int, t1: int,
+                  sensor_time: int, payload: bytes = b"") -> bytes:
+    header = struct.pack(
+        protocol.HEADER_FMT, protocol.MAGIC, ptype, sensor, seq, t0, t1,
+        sensor_time, len(payload), 0,
+    )
+    body = header + payload
+    return body + struct.pack("<H", protocol.crc16(body))
+
+
+def _make_recording(n_packets: int = 5) -> bytes:
+    info = protocol.StartInfo(
+        sensor_count=2, sensor_mask=0b101, acc_range=0x0C, gyr_range=0x00,
+        acc_filter=0x02, gyr_filter=0x02, fifo_time=False,
+        acc_lsb_per_g=2048.0, gyr_lsb_per_dps=16.4, odr_hz=800.0,
+        start_sensor_time=(0, 0, 0),
+    )
+    start_payload = struct.pack(
+        protocol.START_FMT, 2, 0x0B, 0x0C, 0x00, 0x02, 0x02, 0, 0b101,
+        2048.0, 16.4, 800.0, 0, 0, 0,
+    )
+    frame = struct.pack("<B6h", 0x8C, 0, 0, 0, 0, 0, 2048) * 16
+    chunks = [_packet_bytes(protocol.PKT_START, protocol.SENSOR_NONE, 0,
+                            0, 0, 0, start_payload)]
+    seq = 1
+    raw0 = 50_000
+    raw2 = 70_000
+    for k in range(n_packets):
+        anchor = 1_000_000 + k * 20_000
+        for sid, raw in ((0, raw0), (2, raw2)):
+            chunks.append(_packet_bytes(
+                protocol.PKT_DATA, sid, seq, anchor, anchor + 100,
+                (raw + k * 512) & 0xFFFFFF, frame,
+            ))
+            seq += 1
+    stop_payload = struct.pack(
+        protocol.STOP_FMT, seq, 0, n_packets * 20_000,
+    )
+    chunks.append(_packet_bytes(
+        protocol.PKT_STOP, protocol.SENSOR_NONE, seq,
+        n_packets * 20_000, n_packets * 20_000, 0, stop_payload,
+    ))
+    return b"".join(chunks)
+
+
+def test_recording_import():
+    data = _make_recording()
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        binary = tmp_path / "rec_001.bin"
+        binary.write_bytes(data)
+        state = RecordingState()
+        events = list(iter_recording(binary, state))
+        assert state.info is not None
+        assert state.stop_info is not None
+        assert protocol.active_sensor_ids(state.info) == (0, 2)
+        assert state.packets == 2 * 5 + 2
+        batches = [e for e in events if e[0] == "batch"]
+        assert len(batches) == 10
+        assert sum(len(e[2]) for e in batches) == 160
+        times = [t for e in batches if e[1] == 0 for t, _ in e[2]]
+        assert len(times) == 80
+        assert np.all(np.diff(times) > 0)
+        assert abs(np.median(np.diff(times)) - 1250.0) < 2.0
+
+        result = import_recording(
+            binary, reports_dir=tmp_path / "reports", body_id="B",
+            source_kind="flash", source_name="rec_001.bin",
+        )
+        assert result.samples == 160
+        assert abs(result.duration_s - 0.1) < 1e-9
+        session = result.session_dir
+        for name in ("raw.csv", "events.jsonl", "session.json",
+                     "summary.json", "summary.md", "source.bin"):
+            assert (session / name).is_file(), name
+        assert (session / "source.bin").read_bytes() == data
+        raw_rows = (session / "raw.csv").read_text().strip().splitlines()
+        assert len(raw_rows) == 161
+        import json
+        meta = json.loads((session / "session.json").read_text())
+        assert meta["source"]["kind"] == "flash"
+        assert meta["source"]["name"] == "rec_001.bin"
+        flight = load_host_csv(str(session / "raw.csv"))
+        assert flight.n_sensors == 2
+        assert flight.sensor_ids == (0, 2)
+
+
+def test_flash_download():
+    class FlashTransport(Transport):
+        description = "fake-flash"
+
+        def __init__(self, files):
+            self.files = files
+            self.rx = bytearray()
+            self.cmd = bytearray()
+            self.dropped = False
+
+        def write(self, data: bytes) -> None:
+            self.cmd.extend(data)
+            while b"\n" in self.cmd:
+                idx = self.cmd.index(b"\n")
+                line = bytes(self.cmd[:idx]).decode().strip()
+                del self.cmd[:idx + 1]
+                if line == "files":
+                    body = ",".join(f"{n}:{len(d)}" for n, d in self.files.items())
+                    self.rx.extend(f"OK free=1234 files={body}\n".encode())
+                elif line.startswith("dump "):
+                    _, name, off, length = line.split()
+                    offset, length = int(off), int(length)
+                    file = self.files[name]
+                    if offset == 0 and not self.dropped:
+                        self.dropped = True  # simulate one lost response
+                        continue
+                    chunk = file[offset:offset + length]
+                    payload = struct.pack("<I", offset) + chunk
+                    self.rx.extend(_packet_bytes(
+                        protocol.PKT_FILE_DUMP, protocol.SENSOR_NONE, offset,
+                        0, 0, 0, payload,
+                    ))
+                elif line == "stop":
+                    self.rx.extend(b"OK\n")
+
+        def read(self, timeout: float) -> bytes:
+            if not self.rx:
+                time.sleep(min(max(timeout, 0.0), 0.001))
+                return b""
+            data = bytes(self.rx)
+            self.rx.clear()
+            return data
+
+    payload = _make_recording(2)
+    link = Link(FlashTransport({"rec_001.bin": payload}))
+    free, files = link.files()
+    assert free == 1234
+    assert files == {"rec_001.bin": len(payload)}
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp) / "download.bin"
+        got = link.download("rec_001.bin", dest)
+        assert got == len(payload)
+        assert dest.read_bytes() == payload
+    try:
+        link.download("missing.bin", Path(tempfile.gettempdir()) / "unused.bin")
+        assert False, "missing file should fail"
+    except LinkError:
+        pass
+
+
+class _FlashDeviceTransport(Transport):
+    """Stateful fake ESP32 for save/files/remove/dump and live start/stop."""
+
+    description = "fake-device"
+
+    def __init__(self, files=None):
+        self.files = dict(files or {})
+        self.rx = bytearray()
+        self.cmd = bytearray()
+        self.streaming = False
+        self.saving = False
+        self.failed = False
+        self.current = ""
+        self.nbytes = 0
+        self.auto_finish_polls = None
+        self.status_polls = 0
+        self.next_id = 1 + max(
+            (int(n[4:7]) for n in self.files if n.startswith("rec_")),
+            default=0,
+        )
+
+    def _ok(self, text=""):
+        self.rx.extend(f"OK {text}\n".encode())
+
+    def _err(self, text):
+        self.rx.extend(f"ERR {text}\n".encode())
+
+    def _start_payload(self):
+        return struct.pack(
+            protocol.START_FMT, 2, 0x0B, 0x0C, 0x00, 0x02, 0x02, 0,
+            0b11, 2048.0, 16.4, 800.0, 0, 0, 0,
+        )
+
+    def write(self, data: bytes) -> None:
+        self.cmd.extend(data)
+        while b"\n" in self.cmd:
+            idx = self.cmd.index(b"\n")
+            line = bytes(self.cmd[:idx]).decode().strip()
+            del self.cmd[:idx + 1]
+            self._handle(line)
+
+    def _handle(self, line: str) -> None:
+        if line == "start":
+            if self.saving or self.streaming:
+                self._err("busy")
+                return
+            self.streaming = True
+            self.rx.extend(_packet_bytes(
+                protocol.PKT_START, protocol.SENSOR_NONE, 0, 0, 0, 0,
+                self._start_payload(),
+            ))
+        elif line == "stop":
+            if self.streaming:
+                self.streaming = False
+                stop = struct.pack(protocol.STOP_FMT, 0, 0, 0)
+                self.rx.extend(_packet_bytes(
+                    protocol.PKT_STOP, protocol.SENSOR_NONE, 1, 0, 0, 0, stop,
+                ))
+            if self.saving:
+                self._finish_save()
+            self._ok()
+        elif line.startswith("save start"):
+            if self.saving or self.streaming:
+                self._err("busy")
+                return
+            seconds = int(line.split()[2]) if len(line.split()) > 2 else 30
+            self.saving = True
+            self.failed = False
+            self.status_polls = 0
+            self.current = f"rec_{self.next_id:03d}.bin"
+            self.next_id += 1
+            self.nbytes = 0
+            self._ok(f"save started file={self.current} seconds={seconds}")
+        elif line == "save status":
+            if self.saving and self.auto_finish_polls is not None:
+                self.status_polls += 1
+                if self.status_polls >= self.auto_finish_polls:
+                    self._finish_save()
+            state = "1" if self.saving else "0"
+            elapsed = 500 if self.saving else 1000
+            self._ok(
+                f"saving={state} file={self.current} bytes={self.nbytes} "
+                f"elapsed_ms={elapsed} failed={int(self.failed)} dropped=0"
+            )
+        elif line == "save stop":
+            if not self.saving:
+                self._err("not saving")
+                return
+            self._finish_save()
+            self._ok(
+                f"saved file={self.current} bytes={self.nbytes} "
+                f"duration_ms=1000 dropped=0 enqueued=7"
+            )
+        elif line == "files":
+            body = ",".join(
+                f"{name}:{len(data)}" for name, data in self.files.items()
+            )
+            self._ok(f"free=4096 files={body}")
+        elif line.startswith("remove "):
+            name = line.split()[1]
+            if name not in self.files:
+                self._err("not found")
+                return
+            del self.files[name]
+            self._ok()
+        elif line.startswith("dump "):
+            _, name, off, length = line.split()
+            offset, length = int(off), int(length)
+            if self.streaming or self.saving:
+                self._err("busy")
+                return
+            if name not in self.files:
+                self._err("not found")
+                return
+            payload = struct.pack("<I", offset) + \
+                self.files[name][offset:offset + length]
+            self.rx.extend(_packet_bytes(
+                protocol.PKT_FILE_DUMP, protocol.SENSOR_NONE, offset,
+                0, 0, 0, payload,
+            ))
+        else:
+            self._err("unknown command")
+
+    def _finish_save(self) -> None:
+        self.saving = False
+        self.nbytes = 900
+        self.files[self.current] = b"x" * self.nbytes
+
+    def finish_save(self) -> None:
+        self._finish_save()
+
+    def read(self, timeout: float) -> bytes:
+        if not self.rx:
+            time.sleep(min(max(timeout, 0.0), 0.01))
+            return b""
+        data = bytes(self.rx)
+        self.rx.clear()
+        return data
+
+    def close(self) -> None:
+        pass
+
+
+def test_flash_link_commands():
+    transport = _FlashDeviceTransport()
+    link = Link(transport)
+    started = link.save_start(5)
+    assert started.file == "rec_001.bin" and started.seconds == 5
+    status = link.save_status()
+    assert status.saving and status.file == "rec_001.bin"
+    assert not status.failed
+    transport.finish_save()
+    status = link.save_status()
+    assert not status.saving
+    assert status.file == "rec_001.bin" and status.bytes == 900
+    assert status.elapsed_ms == 1000 and not status.failed
+
+    started = link.save_start(3)
+    assert started.file == "rec_002.bin" and started.seconds == 3
+    result = link.save_stop()
+    assert result.file == "rec_002.bin" and result.bytes == 900
+    assert result.duration_ms == 1000 and result.dropped == 0
+    assert result.enqueued == 7
+    assert set(transport.files) == {"rec_001.bin", "rec_002.bin"}
+
+    link.save_start(2)
+    transport.finish_save()
+    transport.failed = True
+    assert link.save_status().failed
+    link.remove("rec_001.bin")
+    assert "rec_001.bin" not in transport.files
+
+
+def test_flash_record_cli():
+    transport = _FlashDeviceTransport()
+    original_open_link = live.open_link
+    live.open_link = lambda args: Link(transport)
+    try:
+        transport.auto_finish_polls = 2
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert live.main(["--flash-record", "5"]) == 0
+        text = out.getvalue()
+        assert "recording rec_001.bin (max 5 s)" in text
+        assert "# saved file=rec_001.bin" in text
+        assert "rec_001.bin" in transport.files
+
+        # A second run reuses the same ESP32 session and takes rec_002.bin.
+        transport.auto_finish_polls = 1
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert live.main(["--flash-record"]) == 0
+        text = out.getvalue()
+        assert "recording rec_002.bin (max 30 s)" in text
+        assert "# saved file=rec_002.bin" in text
+        assert {"rec_001.bin", "rec_002.bin"} <= set(transport.files)
+
+        # Ctrl-C stops an active recording and saves it.
+        transport.auto_finish_polls = None
+        original_sleep = time.sleep
+        def interrupt(_seconds):
+            raise KeyboardInterrupt
+        live.time.sleep = interrupt
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                assert live.main(["--flash-record"]) == 0
+        finally:
+            live.time.sleep = original_sleep
+        text = out.getvalue()
+        assert "stopping flash recording" in text
+        assert "# saved file=rec_003.bin" in text
+        assert not transport.saving
+        assert "rec_003.bin" in transport.files
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert live.main(["--flash-remove", "rec_001.bin"]) == 0
+        assert "# removed rec_001.bin" in out.getvalue()
+        assert "rec_001.bin" not in transport.files
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert live.main(["--flash-record", "0"]) == 2
+            assert live.main(["--flash-record", "31"]) == 2
+            assert live.main(["--flash-record", "--gui"]) == 2
+            assert live.main(["--flash-record", "--csv", "x.csv"]) == 2
+            assert live.main(["--flash-remove", "rec_002.bin", "--gui"]) == 2
+    finally:
+        live.open_link = original_open_link
+
+
 def _packet(seq: int, ptype: int = protocol.PKT_DATA) -> protocol.Packet:
     return protocol.Packet(ptype, 0, seq, 0, 0, 0, 0, b"")
 
 
+def test_link_command_diagnostics():
+    class DiagTransport(Transport):
+        description = "diag"
+
+        def __init__(self):
+            self.rx = bytearray()
+            self.commands = []
+
+        def write(self, data: bytes) -> None:
+            line = data.decode().strip()
+            self.commands.append(line)
+            if line == "test":
+                self.rx.extend(
+                    b"# test: sck=18 miso=19 mosi=23\n"
+                    b"# sensor 0 (cs=16): chip_id=0x00 slow=0x00\n"
+                    b"#   spi mode0 @ 1000000 Hz: chip_id=0x00 FAIL\n"
+                    b"#   -> no response: every read is 0x00\n"
+                    b"OK\n"
+                )
+
+        def read(self, timeout: float) -> bytes:
+            # Split replies mid-line to exercise stream reassembly.
+            chunk = bytes(self.rx[:11])
+            del self.rx[:11]
+            return chunk
+
+        def close(self) -> None:
+            pass
+
+    link = Link(DiagTransport())
+    assert link.command("test", timeout=1.0) == ""
+    assert link.transport.commands == ["test"]
+
+
 def test_link_sequence_filter():
-    link = Link(_DummyTransport())
-    link._reset_sequence(0)
-    assert link._accept_seq(_packet(1))
-    assert link._accept_seq(_packet(2))
-    assert not link._accept_seq(_packet(2))  # duplicate
-    assert link.stats.duplicates == 1
-    assert link._accept_seq(_packet(4))  # gap of 3
-    assert link.stats.lost == 1
-    assert link._accept_seq(_packet(3))  # late packet accepted
-    assert link.stats.lost == 0
-    assert not link._accept_seq(_packet(3))  # duplicate late packet
+    stats = protocol.StreamStats()
+    seq = SequenceFilter(stats)
+    seq.reset(0)
+    assert seq.accept(_packet(1))
+    assert seq.accept(_packet(2))
+    assert not seq.accept(_packet(2))  # duplicate
+    assert stats.duplicates == 1
+    assert seq.accept(_packet(4))  # gap of 3
+    assert stats.lost == 1
+    assert seq.accept(_packet(3))  # late packet accepted
+    assert stats.lost == 0
+    assert not seq.accept(_packet(3))  # duplicate late packet
 
 
 def test_stream_decoding():
@@ -257,13 +811,220 @@ def test_experiment_workflow():
         assert (session / "attempts" / "pendulum_001_window.csv").is_file()
 
 
+def test_two_sensors_with_missing_third():
+    """Advertised third sensor is silent: session drops it and keeps working."""
+    rng = np.random.default_rng(9)
+    mass = 0.35
+    dims = np.array([0.20, 0.12, 0.08])
+    Q = Rotation.random(random_state=rng).as_matrix()
+    I_box = np.diag([
+        mass * (dims[1] ** 2 + dims[2] ** 2) / 12,
+        mass * (dims[0] ** 2 + dims[2] ** 2) / 12,
+        mass * (dims[0] ** 2 + dims[1] ** 2) / 12,
+    ])
+    I_true = 0.5 * (Q @ I_box @ Q.T + (Q @ I_box @ Q.T).T)
+    rho = np.array([[0.04, 0.01, -0.02], [-0.03, 0.04, 0.02]])
+    rotations = np.array([np.eye(3), Rotation.random(random_state=rng).as_matrix()])
+    g = 9.80665
+    g_B = np.array([0.0, 0.0, g])
+    sensors = (0, 1)
+    info = _start_info(0b111, 3)  # firmware advertised 3, but only S0/S1 send
+    fs = 800.0
+    dt_us = 1e6 / fs
+
+    with tempfile.TemporaryDirectory() as tmp:
+        exp = Experiment(info, ExperimentConfig(
+            reports_dir=tmp, body_id="two_sensors",
+        ))
+        assert exp.sensor_ids == (0, 1, 2)
+
+        def feed_all(t0_us, n, make):
+            for k in range(n):
+                t_us = t0_us + k * dt_us
+                for row, sid in enumerate(sensors):
+                    acc, gyro = make(row)
+                    exp.feed(sid, [(t_us, tuple(acc), tuple(gyro))])
+
+        def rest(row):
+            return rotations[row] @ g_B, (0.0, 0.0, 0.0)
+
+        exp.start_calibration()
+        feed_all(1_000_000.0, int(1.2 * fs), rest)
+        assert "calibrated 2 sensor(s)" in exp.status, exp.status
+        assert exp.sensor_ids == (0, 1)
+        assert exp.lost_sensor_ids == [2]
+        assert exp.calibration_meta["sensor_ids"] == [0, 1]
+
+        exp.start_throw()
+        t = 3_000_000.0
+        n_rest = int(0.6 * fs)
+        feed_all(t, n_rest, rest)
+        flight = simulate_flight(
+            I_true, np.array([6.0, -8.0, 5.0]), rho, duration=0.6, fs=fs,
+            rotations=rotations,
+        )
+        t += n_rest * dt_us
+        for k in range(len(flight.t)):
+            t_us = t + k * dt_us
+            for row, sid in enumerate(sensors):
+                exp.feed(sid, [(t_us, tuple(flight.acc[row, k]),
+                                tuple(flight.gyro[row, k]))])
+        t += len(flight.t) * dt_us
+        n_impact = int(0.1 * fs)
+        feed_all(t, n_impact, lambda row: (
+            2.5 * (rotations[row] @ g_B), (0.0, 0.0, 0.0),
+        ))
+        t += n_impact * dt_us
+        feed_all(t, int(0.5 * fs), rest)
+        assert len(exp.throws) == 1, exp.status
+        assert exp.shape_error is None, exp.shape_error
+        assert exp.shape_fit is not None
+        true_norm = np.linalg.eigvalsh(I_true) / np.trace(I_true)
+        assert np.max(np.abs(
+            exp.shape_fit.body.principal().moments - true_norm
+        )) < 1e-3
+        assert exp.report is not None
+        assert exp.report["sensor_ids"] == [0, 1]
+        exp.close()
+
+        events = [
+            line for line in (exp.store.directory / "events.jsonl")
+            .read_text(encoding="utf-8").splitlines()
+            if '"sensor_lost"' in line
+        ]
+        assert events
+
+
+def test_calibration_warning():
+    with tempfile.TemporaryDirectory() as tmp:
+        info = _start_info(0b1, 1)
+        exp = Experiment(info, ExperimentConfig(reports_dir=tmp, body_id="B"))
+        exp.start_calibration()
+        for k in range(900):
+            exp.feed(0, [(k * 1250.0, (0.0, 0.0, 10.21), (0.0, 0.0, 0.0))])
+        assert "calibrated" in exp.status
+        assert "warning" in exp.status
+        assert exp.calibration_meta["warnings"]
+        assert abs(exp.calibration_meta["raw_acc_norm_m_s2"]["0"] - 10.21) < 1e-6
+        exp.close()
+
+
+def test_window_report_export():
+    mass = 0.35
+    dims = np.array([0.20, 0.12, 0.08])
+    I_true = np.diag([
+        mass * (dims[1] ** 2 + dims[2] ** 2) / 12,
+        mass * (dims[0] ** 2 + dims[2] ** 2) / 12,
+        mass * (dims[0] ** 2 + dims[1] ** 2) / 12,
+    ])
+    cm_true = np.array([0.03, -0.01, 0.02])
+    p_true = np.array([[0.0, 0.0, 0.0], [0.06, 0.02, -0.03]])
+    rho = p_true - cm_true
+    rotations = np.array([
+        np.eye(3),
+        Rotation.from_euler("xyz", [70.0, -25.0, 40.0], degrees=True).as_matrix(),
+    ])
+    flights = [
+        simulate_flight(
+            I_true, np.array([6.0, -5.0, 4.0]), rho, duration=0.5,
+            fs=800.0, rotations=rotations, gyro_noise=0.001, acc_noise=0.01,
+            seed=1,
+        ),
+        simulate_flight(
+            I_true, np.array([-4.0, 7.0, -6.0]), rho, duration=0.5,
+            fs=800.0, rotations=rotations, gyro_noise=0.001, acc_noise=0.01,
+            seed=2,
+        ),
+    ]
+    rows = []
+    for shift, fl in [(0.0, flights[0]), (1.0, flights[1])]:
+        for k in range(len(fl.t)):
+            t_us = (shift + fl.t[k]) * 1e6
+            for row, sid in enumerate((0, 1)):
+                rows.append((
+                    t_us, sid, tuple(fl.acc[row, k]), tuple(fl.gyro[row, k]),
+                ))
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        csv_path = root / "capture.csv"
+        write_host_csv(str(csv_path), rows)
+        config_path = root / "windows.json"
+        config_path.write_text(json.dumps({
+            "title": "Synthetic <windows>",
+            "rest_windows_s": [],
+            "windows": [
+                {"label": "A", "start_s": 0.05, "end_s": 0.45},
+                {"label": "B", "start_s": 1.05, "end_s": 1.45},
+            ],
+        }), encoding="utf-8")
+        out = root / "out"
+        report, paths = write_window_report(csv_path, config_path, out)
+        assert report["schema"] == "vpv.window_analysis.v1"
+        assert report["fit"]["included_labels"] == ["A", "B"]
+        assert len(report["windows"]) == 2
+        assert all(w["included"] for w in report["windows"])
+        assert report["fit"]["diagnostics"]["shape_residual"] < 0.02
+        true_norm = np.linalg.eigvalsh(I_true) / np.trace(I_true)
+        got = np.array(report["fit"]["body"]["principal_moments_trace1"])
+        assert np.max(np.abs(got - true_norm)) < 0.01, (got, true_norm)
+        for key in ("config", "passport", "markdown", "viewer"):
+            assert paths[key].is_file() and paths[key].stat().st_size > 0
+        assert paths["config"].read_text(encoding="utf-8") == config_path.read_text(encoding="utf-8")
+        html = paths["viewer"].read_text(encoding="utf-8")
+        assert "__THROW_DATA__" not in html
+        assert "Synthetic <windows>" not in html
+        assert "Synthetic \\u003cwindows>" in html  # payload stays script-safe
+        assert json.loads(paths["passport"].read_text(encoding="utf-8")) == report
+
+        # Excluded windows remain in the report without entering the fit.
+        bad_config = root / "bad.json"
+        bad_config.write_text(json.dumps({
+            "rest_windows_s": [],
+            "windows": [
+                {"label": "A", "start_s": 0.05, "end_s": 0.45},
+                {"label": "B", "start_s": 1.05, "end_s": 1.45},
+                {"label": "drop", "start_s": 0.46, "end_s": 0.6,
+                 "include": False, "note": "gap"},
+            ],
+        }), encoding="utf-8")
+        report2, _ = build_window_report(csv_path, bad_config)
+        assert report2["fit"]["included_labels"] == ["A", "B"]
+        assert [w["included"] for w in report2["windows"]] == [True, True, False]
+        assert report2["windows"][2]["note"] == "gap"
+
+        invalid = root / "invalid.json"
+        invalid.write_text(json.dumps({
+            "windows": [{"label": "x", "start_s": 1, "end_s": 0.5}],
+        }), encoding="utf-8")
+        try:
+            load_window_config(invalid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid window span must fail")
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert live.main(["--analyze-windows", str(csv_path)]) == 2
+
+
 if __name__ == "__main__":
     tests = [
         test_protocol_mask,
         test_sensor_clock,
+        test_sensor_clock_outliers,
+        test_sensor_clock_real_torn_pattern,
+        test_sensor_clock_backward_reset,
+        test_attitude_time_guard,
+        test_link_command_diagnostics,
         test_link_sequence_filter,
         test_stream_decoding,
         test_experiment_workflow,
+        test_two_sensors_with_missing_third,
+        test_calibration_warning,
+        test_recording_import,
+        test_flash_download,
+        test_flash_link_commands,
+        test_flash_record_cli,
+        test_window_report_export,
     ]
     for test in tests:
         test()

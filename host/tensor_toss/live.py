@@ -2,14 +2,26 @@
 
 import argparse
 import csv
+import shutil
 import sys
+import tempfile
 import time
+from pathlib import Path
 
-from .config import DEFAULT_BODY_ID, DEFAULT_REPORTS_DIR
+from .config import (
+    DEFAULT_BODY_ID,
+    DEFAULT_FLASH_RECORD_S,
+    DEFAULT_REPORTS_DIR,
+    FLASH_STATUS_MAX_ERRORS,
+    FLASH_STATUS_POLL_S,
+    MAX_FLASH_RECORD_S,
+)
 from .io.csv import CSV_HEADER, sample_row
 from .device import bmi160, protocol
+from .device.link import SaveResult, SaveStatus, open_link
 from .device.session import Session
 from .device.transport import DEFAULT_BAUD, DEFAULT_UDP_PORT, LinkError
+from .experiment.importer import ImportResult, import_recording
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -38,10 +50,33 @@ def build_parser() -> argparse.ArgumentParser:
                    help="live display refresh rate in Hz (default: 5)")
     p.add_argument("--gui", action="store_true",
                    help="open real-time 3D window instead of terminal output")
+    p.add_argument(
+        "--flash-record", nargs="?", const=DEFAULT_FLASH_RECORD_S, type=int,
+        metavar="SECONDS",
+        help="record to ESP32 flash while this CLI runs (Ctrl-C stops), or "
+             f"auto-stop after SECONDS (1..{MAX_FLASH_RECORD_S}, "
+             f"default {DEFAULT_FLASH_RECORD_S})",
+    )
     p.add_argument("--reports-dir", default=DEFAULT_REPORTS_DIR,
                    help=f"experiment reports root (default: {DEFAULT_REPORTS_DIR})")
     p.add_argument("--body-id", default=DEFAULT_BODY_ID,
                    help=f"body identifier for reports (default: {DEFAULT_BODY_ID})")
+    p.add_argument("--flash-list", action="store_true",
+                   help="list recordings saved in ESP32 flash and exit")
+    p.add_argument("--flash-get", metavar="NAME",
+                   help="download a flash recording, import it into reports and exit")
+    p.add_argument("--flash-remove", metavar="NAME",
+                   help="delete a flash recording from ESP32 and exit")
+    p.add_argument("--raw-out", metavar="PATH",
+                   help="also save the downloaded raw .bin to PATH (with --flash-get)")
+    p.add_argument("--import", dest="import_file", metavar="PATH",
+                   help="import an existing recording .bin into reports and exit")
+    p.add_argument("--analyze-windows", metavar="CSV",
+                   help="fit marked flight windows from CSV and build JSON/MD/HTML report")
+    p.add_argument("--windows-config", metavar="JSON",
+                   help="window/rest configuration for --analyze-windows")
+    p.add_argument("--out-dir", metavar="DIR",
+                   help="output directory for --analyze-windows")
     return p
 
 
@@ -132,18 +167,286 @@ def run_live(session: Session, args, csv_writer, csv_file) -> None:
         next_display = now + display_period
 
 
+def _print_import(result: ImportResult, *, raw_path: Path | None = None) -> None:
+    info = result.info
+    ids = " ".join(str(sid) for sid in protocol.active_sensor_ids(info))
+    print(
+        f"# imported: sensors=[{ids}] samples={result.samples} "
+        f"duration={result.duration_s:.2f}s lost={result.stats.lost} "
+        f"duplicates={result.stats.duplicates} crc={result.stats.crc_errors}"
+    )
+    print(f"# session: {result.session_dir}")
+    print(f"# source: {result.session_dir / 'source.bin'}")
+    if raw_path is not None:
+        print(f"# raw binary: {raw_path}")
+
+
+def _print_saved(result: SaveResult) -> None:
+    parts = [
+        f"file={result.file}",
+        f"bytes={result.bytes}",
+        f"duration={result.duration_ms / 1000:.1f}s",
+    ]
+    if result.dropped is not None:
+        parts.append(f"dropped={result.dropped}")
+    if result.enqueued is not None:
+        parts.append(f"enqueued={result.enqueued}")
+    print("# saved " + " ".join(parts), flush=True)
+    print(
+        f"# download: python -m tensor_toss --flash-get {result.file} "
+        f"--raw-out {result.file}",
+        flush=True,
+    )
+
+
+def _result_from_status(status: SaveStatus,
+                        fallback_file: str) -> SaveResult | None:
+    file = status.file or fallback_file
+    if status.failed:
+        print(f"# save failed: {file} ({status.bytes} B)", file=sys.stderr)
+        return None
+    return SaveResult(
+        file=file,
+        bytes=status.bytes,
+        duration_ms=status.elapsed_ms,
+        dropped=status.dropped,
+    )
+
+
+def _run_flash_record(args, set_cmd: str | None) -> int:
+    try:
+        with open_link(args) as link:
+            link.stop()
+            if set_cmd is not None:
+                link.command(set_cmd)
+            started = link.save_start(args.flash_record)
+            print(
+                f"# {link.description}: recording {started.file} "
+                f"(max {started.seconds} s) to ESP32 flash; Ctrl-C stops",
+                flush=True,
+            )
+            next_poll = time.monotonic() + FLASH_STATUS_POLL_S
+            errors = 0
+            last_second = -1
+            try:
+                while True:
+                    now = time.monotonic()
+                    if now < next_poll:
+                        time.sleep(min(0.05, next_poll - now))
+                        continue
+                    next_poll = now + FLASH_STATUS_POLL_S
+                    try:
+                        status = link.save_status()
+                    except (LinkError, OSError):
+                        errors += 1
+                        if errors >= FLASH_STATUS_MAX_ERRORS:
+                            raise
+                        continue
+                    errors = 0
+                    second = status.elapsed_ms // 1000
+                    if status.saving and second != last_second:
+                        last_second = second
+                        dropped = (
+                            f" dropped={status.dropped}"
+                            if status.dropped else ""
+                        )
+                        print(
+                            f"#   {second:3d} s  {status.bytes} B{dropped}",
+                            flush=True,
+                        )
+                    if not status.saving:
+                        result = _result_from_status(status, started.file)
+                        if result is None:
+                            return 1
+                        _print_saved(result)
+                        return 0
+            except KeyboardInterrupt:
+                print("\n# stopping flash recording...", flush=True)
+                try:
+                    status = link.save_status()
+                except (LinkError, OSError):
+                    status = None
+                if status is not None and not status.saving:
+                    result = _result_from_status(status, started.file)
+                    if result is None:
+                        return 1
+                    _print_saved(result)
+                    return 0
+                result = link.save_stop()
+                _print_saved(result)
+                return 0
+    except (LinkError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\n# cancelled", file=sys.stderr)
+        return 1
+
+
+def _run_flash_list(args) -> int:
+    try:
+        with open_link(args) as link:
+            free, files = link.files()
+    except (LinkError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    print(f"# free={free} bytes")
+    if not files:
+        print("# no recordings")
+    for name, size in sorted(files.items()):
+        print(f"{name}\t{size}")
+    return 0
+
+
+def _run_flash_remove(args) -> int:
+    try:
+        with open_link(args) as link:
+            link.stop()
+            link.remove(args.flash_remove)
+    except (LinkError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"# removed {args.flash_remove}")
+    return 0
+
+
+def _run_flash_get(args) -> int:
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix="tensor_toss_", suffix=".bin", delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+        with open_link(args) as link:
+            link.stop()
+            _, files = link.files()
+            if args.flash_get not in files:
+                raise LinkError(f"no such recording on device: {args.flash_get}")
+            size = files[args.flash_get]
+            print(f"# downloading {args.flash_get} ({size} bytes)", flush=True)
+            last_mark = -1
+
+            def progress(done: int, total: int) -> None:
+                nonlocal last_mark
+                mark = int(done * 4 / total) if total else 4
+                if mark != last_mark:
+                    last_mark = mark
+                    print(f"#   {min(100, mark * 25)}%", flush=True)
+
+            link.download(args.flash_get, tmp_path, progress=progress)
+        raw_path = None
+        if args.raw_out:
+            raw_path = Path(args.raw_out)
+            raw_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(tmp_path, raw_path)
+        result = import_recording(
+            tmp_path,
+            reports_dir=args.reports_dir,
+            body_id=args.body_id,
+            source_kind="flash",
+            source_name=args.flash_get,
+        )
+        _print_import(result, raw_path=raw_path)
+        return 0
+    except (LinkError, OSError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _run_import(args) -> int:
+    try:
+        result = import_recording(
+            args.import_file,
+            reports_dir=args.reports_dir,
+            body_id=args.body_id,
+            source_kind="file",
+        )
+    except (OSError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    _print_import(result)
+    return 0
+
+
+def _run_analyze_windows(args) -> int:
+    from .experiment.window_report import write_window_report
+
+    try:
+        report, paths = write_window_report(
+            args.analyze_windows,
+            args.windows_config,
+            args.out_dir,
+        )
+    except (OSError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    diag = report["fit"]["diagnostics"]
+    print(
+        f"# windows={len(report['windows'])} "
+        f"included={len(report['fit']['included_labels'])} "
+        f"shape_residual={100 * diag['shape_residual']:.2f}%"
+    )
+    for name, path in paths.items():
+        print(f"# {name}: {path}")
+    return 0
+
+
+def _validate_args(args) -> str | None:
+    if args.refresh <= 0:
+        return "--refresh must be positive"
+    if not 0 < args.wifi_port < 65536:
+        return "--wifi-port must be in 1..65535"
+    if args.host and not args.wifi:
+        return "--host requires --wifi"
+    if args.flash_record is not None and not (
+        1 <= args.flash_record <= MAX_FLASH_RECORD_S
+    ):
+        return f"--flash-record must be 1..{MAX_FLASH_RECORD_S}"
+    if args.raw_out and not args.flash_get:
+        return "--raw-out requires --flash-get"
+    if (args.windows_config or args.out_dir) and not args.analyze_windows:
+        return "--windows-config/--out-dir require --analyze-windows"
+    if args.analyze_windows and not (args.windows_config and args.out_dir):
+        return "--analyze-windows requires --windows-config and --out-dir"
+    modes = [
+        name for enabled, name in (
+            (args.gui, "--gui"),
+            (args.csv, "--csv"),
+            (args.flash_record is not None, "--flash-record"),
+            (args.flash_list, "--flash-list"),
+            (args.flash_get, "--flash-get"),
+            (args.flash_remove is not None, "--flash-remove"),
+            (args.import_file, "--import"),
+            (args.analyze_windows, "--analyze-windows"),
+        ) if enabled
+    ]
+    if len(modes) > 1:
+        return "cannot combine " + ", ".join(modes)
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.refresh <= 0:
-        print("error: --refresh must be positive", file=sys.stderr)
+    problem = _validate_args(args)
+    if problem is not None:
+        print(f"error: {problem}", file=sys.stderr)
         return 2
-    if not 0 < args.wifi_port < 65536:
-        print("error: --wifi-port must be in 1..65535", file=sys.stderr)
-        return 2
-    if args.host and not args.wifi:
-        print("error: --host requires --wifi", file=sys.stderr)
-        return 2
+    if args.analyze_windows:
+        return _run_analyze_windows(args)
+    if args.flash_list:
+        return _run_flash_list(args)
+    if args.flash_get:
+        return _run_flash_get(args)
+    if args.flash_remove is not None:
+        return _run_flash_remove(args)
+    if args.import_file:
+        return _run_import(args)
     set_cmd = build_set_command(args)
+    if args.flash_record is not None:
+        return _run_flash_record(args, set_cmd)
     if args.gui:
         try:
             from .ui.gui import run_gui
