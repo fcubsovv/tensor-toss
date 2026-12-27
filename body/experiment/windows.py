@@ -13,10 +13,10 @@ import numpy as np
 
 from ..core.constants import STANDARD_GRAVITY
 from ..core.flight import Flight
-from ..core.tensor import to_components
+from ..core.numeric import odd_window, runs
 from ..identification.fit import FlightFit, fit_flights
 from ..identification.geometry import rivals_matrices
-from ..identification.inertia import shape_system
+from ..identification.inertia import shape_residual
 from ..identification.motion import body_kinematics
 from ..identification.tracking import scan_shape_quality
 
@@ -75,14 +75,6 @@ class DetectedFlights:
     diagnostics: dict
 
 
-def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
-    mask = np.asarray(mask, bool)
-    if not mask.any():
-        return []
-    edges = np.flatnonzero(np.diff(np.r_[False, mask, False].astype(np.int8)))
-    return [(int(edges[i]), int(edges[i + 1])) for i in range(0, len(edges), 2)]
-
-
 def _merge_runs(
     runs: list[tuple[int, int]],
     gap_samples: int,
@@ -112,12 +104,12 @@ def _rest_estimate(
            < cfg.rest_acc_tol_g * STANDARD_GRAVITY)
     )
     dt = float(np.median(np.diff(t)))
-    runs = [
-        (a, b) for a, b in _runs(mask)
+    rest_runs = [
+        (a, b) for a, b in runs(mask)
         if (b - a) * dt >= cfg.rest_min_s
     ]
     rest_spans = tuple(
-        (float(t[a]), float(t[b - 1])) for a, b in runs
+        (float(t[a]), float(t[b - 1])) for a, b in rest_runs
     )
     if int(mask.sum()) >= max(8, int(0.01 * n)):
         bias = np.median(flight.gyro[:, mask, :], axis=1)
@@ -132,14 +124,6 @@ def _rest_estimate(
             bias = np.zeros((m, 3))
             method = "zero"
     return np.asarray(bias, float), rest_spans, method
-
-
-def _savgol_window(t: np.ndarray, time_s: float = 0.04) -> int:
-    dt = float(np.median(np.diff(t)))
-    window = max(5, int(round(time_s / dt)))
-    if window % 2 == 0:
-        window -= 1
-    return max(window, 5)
 
 
 def _candidate_segments(
@@ -167,10 +151,10 @@ def _candidate_segments(
     gap = max(1, int(round(0.06 / dt)))
     min_len = max(5, int(round(cfg.rho_min_segment_s / dt)))
     segments = [
-        (a, b) for a, b in _merge_runs(_runs(mask), gap)
+        (a, b) for a, b in _merge_runs(runs(mask), gap)
         if b - a >= min_len
     ]
-    sav = _savgol_window(t)
+    sav = odd_window(t)
     matrices = rivals_matrices(t, omega_ref, sav)
     return matrices, np.asarray(segments, dtype=int).reshape(-1, 2)
 
@@ -225,11 +209,11 @@ def _find_free_runs(
     )
     low = external < cfg.external_acc_max_g * STANDARD_GRAVITY
     gap = max(1, int(round(cfg.window_gap_s / dt)))
-    runs = _merge_runs(_runs(low), gap)
+    merged = _merge_runs(runs(low), gap)
     edge = max(1, int(round(cfg.edge_trim_s / dt)))
     min_samples = max(5, int(round(cfg.min_flight_s / dt)))
     raw: list[tuple[int, int]] = []
-    for a, b in runs:
+    for a, b in merged:
         if b - a < max(5, int(round(0.7 * min_samples))):
             continue
         a2 = min(a + edge, b - 1)
@@ -264,14 +248,10 @@ def window_shape_residual(
     """Невязка формы окна против общего I и omega_B окна."""
     window = flight.between(float(start_s), float(end_s))
     omega, _ = body_kinematics(window, body, gyro_bias)
-    system = shape_system(window.t - window.t[0], omega)
-    norm = float(np.linalg.norm(system))
-    components = to_components(body.inertia)
-    residual = (
-        float(np.linalg.norm(system @ components) / norm)
-        if norm > 0.0 else 1.0
+    residual = shape_residual(
+        window.t - window.t[0], omega, body.inertia,
     )
-    return residual, omega
+    return float(residual), omega
 
 
 def _fit_windows(

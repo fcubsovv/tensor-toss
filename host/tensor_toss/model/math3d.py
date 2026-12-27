@@ -142,6 +142,32 @@ class Quat(NamedTuple):
         dq = Quat.from_axis_angle(omega / wn, wn * dt)
         return (self * dq).normalized()
 
+    def slerp(self, other: "Quat", u: float) -> "Quat":
+        """Сферическая линейная интерполяция между двумя ориентациями."""
+        a, b = self, other
+        dot = a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z
+        if dot < 0.0:
+            b = Quat(-b.w, -b.x, -b.y, -b.z)
+            dot = -dot
+        dot = max(-1.0, min(1.0, dot))
+        if dot > 0.9995:
+            return Quat(
+                a.w + u * (b.w - a.w),
+                a.x + u * (b.x - a.x),
+                a.y + u * (b.y - a.y),
+                a.z + u * (b.z - a.z),
+            ).normalized()
+        theta = math.acos(dot)
+        s = math.sin(theta)
+        wa = math.sin((1.0 - u) * theta) / s
+        wb = math.sin(u * theta) / s
+        return Quat(
+            wa * a.w + wb * b.w,
+            wa * a.x + wb * b.x,
+            wa * a.y + wb * b.y,
+            wa * a.z + wb * b.z,
+        )
+
     def to_euler_deg(self) -> Vec3:
         """Углы Эйлера ZYX (roll, pitch, yaw) в градусах."""
         w, x, y, z = self

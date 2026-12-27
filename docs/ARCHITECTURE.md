@@ -88,10 +88,10 @@ flowchart TB
 
 ```mermaid
 flowchart BT
-    CORE["core/<br/>constants · tensor · kinematics · model · flight"]
-    ID["identification/<br/>inertia · geometry · fit"]
+    CORE["core/<br/>constants · tensor · kinematics · numeric · model · flight"]
+    ID["identification/<br/>inertia · geometry · fit · motion · tracking"]
     SC["scaling/<br/>oscillation · inertia · pendulum"]
-    EXP["experiment/<br/>segment · campaign · report"]
+    EXP["experiment/<br/>segment · windows · replay · campaign · report"]
     IO["io/csv.py"]
     SIM["simulation/flight.py"]
     API["body/__init__.py<br/>публичный фасад"]
@@ -119,8 +119,8 @@ flowchart BT
     CSV["io/csv.py"]
     DEV["device/<br/>protocol · bmi160 · timing · transport<br/>→ link → session · offline"]
     MOD["model/<br/>math3d · noise<br/>→ calibration · rest → attitude"]
-    EXP["experiment/<br/>store · controller · importer"]
-    UI["ui/<br/>stream · frame_average · viewer3d · gui · throw_viewer"]
+    EXP["experiment/<br/>store · controller · importer<br/>· reporting · window/replay report"]
+    UI["ui/<br/>stream · frame_average · viewer3d · playback · gui"]
     CLI["live.py"]
 
     EXP --> CFG
@@ -160,23 +160,23 @@ flowchart BT
 ├── host/tensor_toss/             приём и автоматизация
 │   ├── device/                   protocol, bmi160, timing, transport, link, session, offline
 │   ├── model/                    math3d, noise, calibration, rest, attitude
-│   ├── experiment/               controller, store, importer, window_report, replay_report
+│   ├── experiment/               controller, store, importer, reporting, window_report, replay_report
 │   ├── io/csv.py                 длинный CSV
-│   ├── ui/                       gui, stream, frame_average, viewer3d, throw_viewer (HTML)
+│   ├── ui/                       gui, stream, frame_average, viewer3d (Canvas3D), playback (--view)
 │   ├── config.py                 host-дефолты
 │   ├── live.py                   CLI
 │   ├── __main__.py               python -m tensor_toss
 │   └── tests/test_host.py
 ├── body/                         офлайн-ядро
-│   ├── core/                     constants, tensor, kinematics, model, flight
+│   ├── core/                     constants, tensor, kinematics, numeric, model, flight
 │   ├── identification/           inertia, geometry, fit, motion, tracking
 │   ├── scaling/                  oscillation, inertia, pendulum
-│   ├── experiment/               segment, windows, campaign, report
+│   ├── experiment/               segment, windows, replay, campaign, report
 │   ├── io/csv.py
 │   ├── simulation/flight.py
 │   ├── tests/test_body.py
 │   └── examples/                 demo.py, from_csv.py
-├── measurements/                 исходные записи: A/ (2 броска + 2 маятника), reference/throw2.csv
+├── measurements/                 исходные записи: A/ (2 броска + 2 маятника, series/ — 41 запись серий), reference/throw2.csv
 ├── reports/                      A/passport/ (итоговый паспорт); сессии <YYYYMMDD_HHMMSS>/ создаются GUI/импортом и игнорируются git
 ├── templates/                    experiment_log.csv, passport_schema.json, window_config.json
 └── personal_tech/                личный PDF/TeX план
@@ -282,16 +282,16 @@ flowchart LR
 | `calibration.json` | `Experiment._finish_calibration` | человек, следующие сессии (пока вручную) | [HOST.md](HOST.md) |
 | `attempts/*.json` | `Experiment` | человек/разбор | [HOST.md](HOST.md) |
 | `summary.json`, `summary.md` | `body/experiment/report.py` | человек, паспорт | [BODY.md](BODY.md) |
-| `passport.json`, `report.md`, `viewer.html` | `host/.../window_report.py` (`--analyze-windows`) | человек, 3D-просмотр | [HOST.md](HOST.md) |
-| `replay.json`, `report.md`, `viewer.html` | `host/.../replay_report.py` (`--replay`) | человек, авто-3D-просмотр | [HOST.md](HOST.md) |
+| `passport.json`, `report.md`, `config.json` | `host/.../window_report.py` (`--analyze-windows`) | человек, Python-плеер `--view` | [HOST.md](HOST.md) |
+| `replay.json`, `report.md` | `host/.../replay_report.py` (`--replay`) | человек, Python-плеер `--view` | [HOST.md](HOST.md) |
 | `templates/passport_schema.json` | шаблон | ручное заполнение | [DATA.md](DATA.md) |
 
 ## Что и как проверяется
 
 | Команда | Что покрывает |
 |---|---|
-| `PYTHONPATH=. python3 body/tests/test_body.py` | алгебра `I`, Штейнер, форма `I`, ЦМ/`p_i`/`C_i`, общее ускорение, масштаб, трифиляр, крутильный эталон, 4+ оси маятника, сегментация, кампания, отчёт, CSV, два датчика и отказ третьего (пересечение окон, ось маятника в S1), автопоиск/трекинг/траектория |
-| `PYTHONPATH=host:. python3 host/tests/test_host.py` | маска активных датчиков, `SensorClock` и выбросы, защита `dt`, фильтр `seq`, декодирование FIFO, полный GUI-сценарий на 2 датчиках, пропавший третий датчик и `sensor_lost`, предупреждение калибровки, импорт `.bin`, загрузка `FILE_DUMP`, CLI `--flash-record` (авто-стоп, повторная запись, Ctrl-C) и `--flash-remove`, офлайн-отчёт `passport.json`/`viewer.html` по окнам, авто-реплей `--replay` и паспорт |
+| `PYTHONPATH=. python3 body/tests/test_body.py` | алгебра `I`, Штейнер, форма `I`, ЦМ/`p_i`/`C_i`, общее ускорение, масштаб, трифиляр, крутильный эталон, 4+ оси маятника, сегментация, кампания, отчёт, CSV, два датчика и отказ третьего (пересечение окон, ось маятника в S1), автопоиск/трекинг/траектория/кадры реплея |
+| `PYTHONPATH=host:. python3 host/tests/test_host.py` | маска активных датчиков, `SensorClock` и выбросы, защита `dt`, фильтр `seq`, декодирование FIFO, полный GUI-сценарий на 2 датчиках, пропавший третий датчик и `sensor_lost`, предупреждение калибровки, импорт `.bin`, загрузка `FILE_DUMP`, CLI `--flash-record` (авто-стоп, повторная запись, Ctrl-C) и `--flash-remove`, офлайн-отчёт `passport.json` по окнам, авто-реплей `--replay`, паспорт и Python-плеер `--view` |
 | `PYTHONPATH=. python3 body/examples/demo.py` | синтетический полёт → форма → абсолютный паспорт |
 | `cd tensor-toss && pio run -e esp32dev` | сборка прошивки |
 

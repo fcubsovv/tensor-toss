@@ -14,6 +14,7 @@ import numpy as np
 from scipy.signal import savgol_filter
 
 from ..core.kinematics import skew
+from ..core.numeric import rms
 
 SAVGOL_POLYORDER = 3
 MIN_DERIVATIVE_SAMPLES = 5
@@ -73,13 +74,13 @@ def identify_geometry(
 
     singular = np.linalg.svd(M, compute_uv=False)
     rho = np.linalg.lstsq(M, acc.T, rcond=None)[0].T
-    cm_residual = _rms(acc - rho @ M.T)
+    cm_residual = rms(acc - rho @ M.T)
 
     positions = np.zeros((m, 3))
     if m > 1:
         diffs = acc[1:] - acc[0]
         positions[1:] = np.linalg.lstsq(M, diffs.T, rcond=None)[0].T
-        position_residual = _rms(diffs - positions[1:] @ M.T)
+        position_residual = rms(diffs - positions[1:] @ M.T)
     else:
         position_residual = 0.0
 
@@ -90,8 +91,3 @@ def identify_geometry(
         "position_residual": position_residual,
     }
     return positions, cm, diagnostics
-
-
-def _rms(values: np.ndarray) -> float:
-    """СКО всех элементов массива."""
-    return float(np.sqrt(np.mean(np.square(values))))

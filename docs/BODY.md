@@ -12,10 +12,10 @@
 
 ```mermaid
 flowchart BT
-    CORE["core/<br/>constants · tensor · kinematics · model · flight"]
+    CORE["core/<br/>constants · tensor · kinematics · numeric · model · flight"]
     ID["identification/<br/>inertia · geometry · fit<br/>motion · tracking"]
     SC["scaling/<br/>oscillation · inertia · pendulum"]
-    EXP["experiment/<br/>segment · windows · campaign · report"]
+    EXP["experiment/<br/>segment · windows · replay · campaign · report"]
     IO["io/csv.py"]
     SIM["simulation/flight.py"]
 
@@ -35,6 +35,7 @@ body/
 │   ├── constants.py         STANDARD_GRAVITY
 │   ├── tensor.py            I: главные оси, поворот, Штейнер, бокс/эллипсоид
 │   ├── kinematics.py        skew, Wahba, интегрирование ориентации
+│   ├── numeric.py           общие runs/odd_window/rms и параметры Савицкого–Голея
 │   ├── model.py             Body, SensorArray
 │   └── flight.py            Flight
 ├── identification/
@@ -50,6 +51,7 @@ body/
 ├── experiment/
 │   ├── segment.py           автовыделение полёта и колебаний
 │   ├── windows.py           автопоиск окон полёта и опор по всей записи
+│   ├── replay.py            кадры окон и полная временная дорожка 3D-реплея
 │   ├── campaign.py          накопление бросков/маятников
 │   └── report.py            summary.json / summary.md
 ├── io/csv.py                длинный CSV ↔ Flight
@@ -84,8 +86,10 @@ from body import (
     detect_flights, DetectConfig,
     prepare_motion, trajectory_window, integrate_motion,
     track_flight_inertia, box_sides_from_ratios, box_sides_from_axis_moments,
+    replay_frames, replay_timeline, window_orientation,
+    ReplayFrames, ReplayTimeline,
     load_host_csv, write_host_csv,
-    orientations, shape_system,
+    orientations, shape_residual, shape_system,
     simulate_flight,
 )
 ```
@@ -93,11 +97,12 @@ from body import (
 | Группа | Имена | Назначение |
 |---|---|---|
 | Данные | `Flight`, `Body`, `SensorArray`, `Principal` | контейнеры с валидацией форм |
-| Форма/геометрия | `fit_flights`, `FlightFit`, `orientations`, `shape_system` | форма `I_C`, ЦМ, `p_i`, `C_i`, диагностика; интегрирование $R(t)$ и система $R(t)I\omega=L_0$ для невязок/3D-реплея |
+| Форма/геометрия | `fit_flights`, `FlightFit`, `orientations`, `shape_system`, `shape_residual` | форма `I_C`, ЦМ, `p_i`, `C_i`, диагностика; интегрирование $R(t)$ и система $R(t)I\omega=L_0$ для невязок/3D-реплея |
 | Колебания | `fit_oscillation`, `axis_from_gyro`, `physical_pendulum`, `Oscillation`, `AxisMoment` | ось, частота, момент маятника |
 | Масштаб | `scale_inertia`, `pendulum_scale`, `trifilar_moment`, `torsion_constant`, `torsion_moment` | абсолютный `I_C` |
 | Сегментация | `search_flight`, `search_oscillation`, конфиги | окна опытов |
 | Авто-реплей | `detect_flights`, `DetectConfig`, `prepare_motion`, `trajectory_window`, `integrate_motion`, `track_flight_inertia`, `box_sides_from_ratios`, `box_sides_from_axis_moments`, `apply_acc_calibration` | окна полёта, опоры, траектория ЦМ, приближённое движение вне окон, скользящая форма и пропорциональный бокс |
+| Кадры реплея | `replay_frames`, `replay_timeline`, `window_orientation`, `ReplayFrames`, `ReplayTimeline` | выборка и интерполяция кадров окна, полная дорожка записи с приближёнными промежутками |
 | Кампания | `Campaign`, `PendulumRecord` | накопление и пересчёт |
 | Отчёт | `build_report`, `format_markdown`, `jsonable` | `summary.json/.md` |
 | CSV | `load_host_csv`, `write_host_csv`, `flight_from_channels` | обмен с host |
@@ -350,6 +355,7 @@ stateDiagram-v2
 | `identification/motion.py` · `prepare_motion` | приводит `gyro`/`acc` всех датчиков в B, считает $a_{ext}$ как среднее $a_i-M(\omega)\rho_i$ (Савицкий–Голей $\dot\omega$, 0.04 с), интегрирует относительную ориентацию |
 | `trajectory_window` | выбирает последнюю опору перед окном: строгий покой или квазипокой ($\lvert a_{ext}\rvert\approx g$, малое $\lvert\omega\rvert$); привязывает ориентацию к $+z$ по $a_{ext}$ в опоре и интегрирует $R a_{ext}-g e_z$ методом трапеций от $v=0$; при отсутствии опоры `anchor_kind="none"` и траектория условна |
 | `integrate_motion` | интегрирует мировое ускорение ЦМ методом трапеций; заданные начальные/конечные позиция и скорость выполняются гладкой полиномиальной поправкой (при только конечной опоре — интегрирование назад). Используется для приближённого движения вне окон броска: gyro-ориентация + акселерометр + удержание на найденном покое. |
+| `experiment/replay.py` · `replay_frames` / `replay_timeline` / `window_orientation` | готовит кадры одного окна и полную временную дорожку записи: внутри окон — точные траектория и скользящая форма, вне окон — приближённое движение с привязкой к границам соседних окон и удержанием на покое; `window_orientation` интегрирует ручное окно по $\omega_B$. Бокс идёт по осям B, поэтому `box_q == q`. |
 | `apply_acc_calibration` | покомпонентно применяет к `acc` паспортные `(a-b)/s` в осях датчиков |
 
 Скользящая форма в коротком окне обычно возбуждает не все три оси, поэтому
@@ -414,7 +420,7 @@ PYTHONPATH=. python3 body/examples/from_csv.py capture.csv
 | `test_campaign_and_report` | накопление с физическими id, форма, масштаб, `summary.md` |
 | `test_two_sensor_campaign_and_axis_frame` | два датчика; отказ третьего между бросками (пересечение 3→2), ЦМ/`p_1`, ось маятника из S1 переводится в `B` через $C_1$ |
 | `test_host_csv_writer_roundtrip` | запись/чтение длинного CSV |
-| `test_auto_detect_track_trajectory` | синтетическая запись покой→толчок→полёт→покой: автоокно и опоры, форма/ЦМ/`p_1`, траектория от покоя, скользящий бокс единичного объёма в осях B, настраиваемое окно формы, проекция некорректных моментов |
+| `test_auto_detect_track_trajectory` | синтетическая запись покой→толчок→полёт→покой: автоокно и опоры, форма/ЦМ/`p_1`, траектория от покоя, скользящий бокс единичного объёма в осях B, кадры окна и полная временная дорожка, настраиваемое окно формы, проекция некорректных моментов |
 
 ## Ограничения `body/`
 

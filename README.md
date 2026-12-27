@@ -145,26 +145,36 @@ PYTHONPATH=host:. python3 -m tensor_toss --analyze-windows \
   measurements/reference/throw2.csv \
   --windows-config templates/window_config.json \
   --out-dir /tmp/throw2_analysis
-# открыть /tmp/throw2_analysis/viewer.html в браузере
 
 # авто-реплей без ручной разметки окон (опционально --passport JSON)
 PYTHONPATH=host:. python3 -m tensor_toss --replay \
   measurements/reference/throw2.csv \
   --passport reports/A/passport/passport.json \
   --out-dir /tmp/throw2_replay
+
+# открыть сохранённый passport.json или replay.json в Python-плеере
+PYTHONPATH=host:. python3 -m tensor_toss --view /tmp/throw2_replay/replay.json
 ```
 
-`viewer.html` — самодостаточная 3D-сцена без сети: окна бросков на шкале
-времени, вращение восстановленного тела по $\omega_B$, корпуса датчиков
-S0/S1, ЦМ, главные оси, эллипсоид инерции и векторы $\omega$ и $L$.
-Числа лежат рядом в `passport.json`, сводка — в `report.md`.
+Оба режима пишут JSON с блоком `replay` и сводку `report.md`; физика
+окон, траектории и скользящей формы живёт в `body/`, а host отвечает только
+за CSV/паспорт, формат отчёта и запись файлов. `--view` открывает
+Tkinter-плеер на общем с live-видом `Canvas3D`: окна бросков на шкале
+времени и в списке, вращение тела по $\omega_B$, корпуса датчиков S0/S1,
+ЦМ, главные оси, эллипсоид инерции, векторы $\omega$ и $L$, пуск/пауза,
+скорость 0.1–2×, скраббер, цикл и переключатели слоёв. ЛКМ вращает камеру,
+ПКМ / Shift+ЛКМ / средняя кнопка двигает её параллельно экрану, колесо
+меняет масштаб, `R` или двойной клик сбрасывает вид.
+
+`--analyze-windows` сохраняет `passport.json`, `report.md` и копию разметки
+`config.json`. В ручном режиме каждое окно интегрируется от собственного
+начала (начальный кадр совпадает с B).
 
 `--replay` сам находит окна свободного полёта, оценивает скользящую форму
 $I(t)/\operatorname{tr}I$ (пропорциональный бокс постоянного объёма в
 фиксированных осях датчика B=S0; окно по умолчанию 0.2 с, настраивается
 `--inertia-window SECONDS`), восстанавливает траекторию ЦМ от последней
-опоры и сохраняет
-`replay.json`, `report.md` и `viewer.html`. `viewer.html` проигрывает всю
+опоры и сохраняет `replay.json` и `report.md`. Плеер проигрывает всю
 запись, выделяя окна бросков; вне окон тело и бокс двигаются приближённо
 (гироскоп + интегрирование акселерометра с привязкой к границам окон и
 покою) и на траектории бросков не влияют. `--passport` подставляет
@@ -189,24 +199,24 @@ tensor-toss/              прошивка ESP32 (PlatformIO, Arduino)
 host/tensor_toss/         приём на ноутбуке
   device/                 protocol, bmi160 FIFO, timing, transport, link, session, offline
   model/                  math3d, noise, calibration, rest, attitude (Махони)
-  experiment/             controller (автоцикл), store (сессия), importer (.bin), window_report, replay_report
+  experiment/             controller (автоцикл), store (сессия), importer (.bin), reporting, window_report, replay_report
   io/csv.py               длинный CSV
-  ui/                     Tkinter GUI, live 3D-вид, офлайн 3D-просмотр окон (HTML)
+  ui/                     Tkinter GUI, live 3D-вид, общий Canvas3D, Python-плеер replay (--view)
   config.py               host-дефолты
   live.py                 CLI
 
 body/                     офлайн-ядро (чистая физика, без serial/GUI)
-  core/                   constants, tensor, kinematics, model, flight
+  core/                   constants, tensor, kinematics, numeric, model, flight
   identification/         inertia, geometry, fit, motion, tracking
   scaling/                oscillation, inertia, pendulum
-  experiment/             segment, windows (автопоиск), campaign, report
+  experiment/             segment, windows (автопоиск), replay, campaign, report
   io/csv.py               load/write CSV, общая сетка
   simulation/flight.py    синтетический свободный полёт
   tests/, examples/
 
 docs/                     эта документация
 measurements/             исходные измерения тела A и reference/throw2.csv
-  A/                      throw_001.bin, throw_002.bin, два маятника
+  A/                      throw_001.bin, throw_002.bin, два маятника, series/ (41 запись серий)
 reports/                  итоговые отчёты (A/passport/) и сессии GUI/импорта
 templates/                шаблоны журнала, паспорта и разметки окон
 personal_tech/            личный технический план (PDF + TeX)
@@ -217,7 +227,7 @@ personal_tech/            личный технический план (PDF + Te
 | Часть | Состояние | Проверка |
 |---|---|---|
 | Прошивка ESP32 | SPI/FIFO с защитой от порчи кадров/SENSORTIME, до 3 датчиков (2 штатно при отсутствии третьего), автоисключение отказавших, USB + WiFi UDP, команды, диагностика, локальная запись ~30 с в LittleFS с буфером 4 КБ и несколькими записями подряд | `pio run -e esp32dev` |
-| Host CLI/GUI | приём, CSV, live 3D-вид, калибровки (с предупреждением о сырой норме ускорения), автоцикл `Calibrate static` / `Throw` / `Pendulum` на активных датчиках (в т.ч. двух), отбрасывание замолчавшего датчика, локальные отчёты, CLI-режим `--flash-record` по WiFi/USB (запись в LittleFS без потока данных через WiFi, Ctrl-C — стоп), несколько записей за сессию ESP32, CLI `--flash-list`/`--flash-get`/`--flash-remove`/`--import`, офлайн-паспорт по окнам и авто-реплей `--replay` с траекторией, скользящим боксом и интерактивным 3D HTML | `host/tests/test_host.py` |
+| Host CLI/GUI | приём, CSV, live 3D-вид, калибровки (с предупреждением о сырой норме ускорения), автоцикл `Calibrate static` / `Throw` / `Pendulum` на активных датчиках (в т.ч. двух), отбрасывание замолчавшего датчика, локальные отчёты, CLI-режим `--flash-record` по WiFi/USB (запись в LittleFS без потока данных через WiFi, Ctrl-C — стоп), несколько записей за сессию ESP32, CLI `--flash-list`/`--flash-get`/`--flash-remove`/`--import`, офлайн-паспорт по окнам и авто-реплей `--replay` с траекторией, скользящим боксом и Python 3D-плеером `--view` | `host/tests/test_host.py` |
 | Офлайн-ядро | форма `I`, ЦМ, `p_i`, `C_i` на 2–3 (и даже 1) датчиках, автопоиск окон, скользящая форма/бокс, траектория ЦМ, маятник, трифиляр, крутильный эталон, совместный масштаб, сегментация, кампания с общими датчиками, отчёт | `body/tests/test_body.py` |
 | Синтетика | полный GUI-сценарий и физические тесты на синтетических полётах | оба теста + `demo.py` |
 

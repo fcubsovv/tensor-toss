@@ -17,10 +17,13 @@ import numpy as np
 from ..core.constants import STANDARD_GRAVITY
 from ..core.flight import Flight
 from ..core.kinematics import orientations, rotation_from_vectors
+from ..core.numeric import (
+    DEFAULT_SAVGOL_TIME_S,
+    MIN_SAVGOL_WINDOW,
+    odd_window,
+    runs,
+)
 from .geometry import rivals_matrices
-
-DEFAULT_SAVGOL_TIME_S = 0.04
-MIN_SAVGOL_WINDOW = 5
 
 
 @dataclass(frozen=True)
@@ -215,14 +218,6 @@ def apply_acc_calibration(
     return Flight(flight.t, flight.gyro, acc, flight.sensor_ids)
 
 
-def _savgol_window(t: np.ndarray, time_s: float = DEFAULT_SAVGOL_TIME_S) -> int:
-    dt = float(np.median(np.diff(t)))
-    window = max(MIN_SAVGOL_WINDOW, int(round(time_s / dt)))
-    if window % 2 == 0:
-        window -= 1
-    return max(window, MIN_SAVGOL_WINDOW)
-
-
 def external_acceleration_body(
     t: np.ndarray,
     omega: np.ndarray,
@@ -235,7 +230,7 @@ def external_acceleration_body(
     if body.sensors is None:
         raise ValueError("body sensor geometry is required")
     t = np.asarray(t, float)
-    window = _savgol_window(t, savgol_time_s)
+    window = odd_window(t, savgol_time_s)
     matrices = rivals_matrices(t, omega, window)
     rho = body.sensors.positions - body.cm
     parts = [
@@ -263,11 +258,6 @@ def prepare_motion(
     )
     orientation = orientations(t - t[0], omega)
     return MotionModel(t.copy(), omega, acc_body, a_ext, orientation)
-
-
-def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
-    edges = np.flatnonzero(np.diff(np.r_[False, mask, False].astype(np.int8)))
-    return [(int(edges[i]), int(edges[i + 1])) for i in range(0, len(edges), 2)]
 
 
 def _rest_anchor(
@@ -319,12 +309,12 @@ def _quasi_anchor(
     if gyro_max_rad_s is not None:
         mask &= np.linalg.norm(omega[lo:hi], axis=1) < gyro_max_rad_s
     dt = float(np.median(np.diff(t)))
-    runs = [
+    spans = [
         (lo + a, lo + b)
-        for a, b in _runs(mask)
+        for a, b in runs(mask)
         if (b - a) * dt >= min_anchor_s
     ]
-    return runs[-1] if runs else None
+    return spans[-1] if spans else None
 
 
 def _up_direction(a_ext: np.ndarray, a: int, b: int, dt: float) -> np.ndarray:

@@ -20,6 +20,14 @@ from .core.tensor import (
     to_components,
 )
 from .experiment.campaign import Campaign, PendulumRecord
+from .experiment.replay import (
+    ReplayFrames,
+    ReplayOrientation,
+    ReplayTimeline,
+    replay_frames,
+    replay_timeline,
+    window_orientation,
+)
 from .experiment.report import build_report, format_markdown, jsonable
 from .experiment.windows import (
     DetectConfig,
@@ -36,7 +44,7 @@ from .experiment.segment import (
     search_oscillation,
 )
 from .identification.fit import FlightFit, fit_flights
-from .identification.inertia import shape_system
+from .identification.inertia import shape_residual, shape_system
 from .identification.motion import (
     MotionModel,
     Trajectory,
@@ -91,6 +99,9 @@ __all__ = [
     "PendulumAxis",
     "PendulumRecord",
     "Principal",
+    "ReplayFrames",
+    "ReplayOrientation",
+    "ReplayTimeline",
     "ScaleResult",
     "Segment",
     "SegmentSearch",
@@ -120,11 +131,14 @@ __all__ = [
     "prepare_motion",
     "principal",
     "radii_of_gyration",
+    "replay_frames",
+    "replay_timeline",
     "rotate",
     "scale_inertia",
     "scan_shape_quality",
     "search_flight",
     "search_oscillation",
+    "shape_residual",
     "shape_system",
     "shift",
     "simulate_flight",
@@ -132,6 +146,7 @@ __all__ = [
     "track_flight_inertia",
     "track_inertia_shape",
     "trajectory_window",
+    "window_orientation",
     "write_host_csv",
     "torsion_constant",
     "torsion_moment",

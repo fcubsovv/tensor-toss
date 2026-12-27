@@ -36,6 +36,8 @@ from body import (
     prepare_motion,
     principal,
     radii_of_gyration,
+    replay_frames,
+    replay_timeline,
     scale_inertia,
     search_flight,
     search_oscillation,
@@ -46,6 +48,7 @@ from body import (
     track_flight_inertia,
     trajectory_window,
     trifilar_moment,
+    window_orientation,
     write_host_csv,
 )
 
@@ -632,6 +635,14 @@ def test_auto_detect_track_trajectory():
     assert traj.position[:, 2].max() > 0.1
     assert traj.position[-1, 2] < 0.0
     assert len(traj.t) == len(traj.position) == len(traj.orientation)
+    quasi = trajectory_window(
+        motion,
+        start_s=window.start_s,
+        end_s=window.end_s,
+        rest_windows_s=(),
+    )
+    assert quasi.anchor_kind in ("quasi", "none")
+    assert np.all(np.isfinite(quasi.position))
 
     track = track_flight_inertia(
         flight.between(window.start_s, window.end_s),
@@ -651,6 +662,43 @@ def test_auto_detect_track_trajectory():
     assert np.allclose(track.axes, np.eye(3))
     assert np.allclose(track.ratios.max(axis=1), 1.0)
     assert np.all(track.residual < 0.02)
+
+    release = int(traj.diagnostics["release_index"])
+    frames = replay_frames(
+        track, traj, motion, start_time=float(flight.t[release]),
+    )
+    assert len(frames.t) == len(traj.t)
+    assert np.array_equal(frames.box_q, frames.q)
+    assert np.allclose(np.linalg.norm(frames.q, axis=1), 1.0, atol=1e-6)
+    sparse = replay_frames(
+        track, traj, motion,
+        start_time=float(flight.t[release]), max_frames=12,
+    )
+    assert len(sparse.t) == 12
+    timeline = replay_timeline(
+        motion,
+        fit.body,
+        t_start=float(flight.t[0]),
+        t_end=float(flight.t[-1]),
+        windows=[(window.start_s, window.end_s)],
+        frames=[frames],
+        velocities=[(traj.velocity[0], traj.velocity[-1])],
+        rest_windows_s=detected.rest_windows_s,
+        track_window_s=0.2,
+        prior_weight=0.05,
+    )
+    assert timeline.t[0] == flight.t[0]
+    assert timeline.t[-1] == flight.t[-1]
+    assert set(timeline.window_index) == {-1, 0}
+    assert np.array_equal(timeline.box_q, timeline.q)
+    assert np.allclose(np.linalg.norm(timeline.q, axis=1), 1.0, atol=1e-6)
+    assert np.all(np.isfinite(timeline.position))
+    orientation = window_orientation(
+        traj.t, frames.omega, max_frames=10,
+    )
+    assert len(orientation.t) == 10
+    assert np.allclose(orientation.q[0], [1.0, 0.0, 0.0, 0.0])
+    assert np.allclose(np.linalg.norm(orientation.q, axis=1), 1.0, atol=1e-6)
     ordered = box_sides_from_axis_moments(
         np.array([0.30, 0.45, 0.25]),
     )

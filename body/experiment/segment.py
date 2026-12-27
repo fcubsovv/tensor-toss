@@ -12,6 +12,7 @@ import numpy as np
 
 from ..core.constants import STANDARD_GRAVITY
 from ..core.flight import Flight
+from ..core.numeric import runs
 
 MIN_SEARCH_SAMPLES = 2
 
@@ -89,16 +90,6 @@ class SegmentSearch:
         return self.state == "failed"
 
 
-def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
-    """Полуинтервалы [start, end) непрерывных True-серий."""
-    mask = np.asarray(mask, bool)
-    if mask.size == 0:
-        return []
-    padded = np.concatenate(([False], mask, [False]))
-    edges = np.flatnonzero(padded[1:] != padded[:-1])
-    return [(int(edges[i]), int(edges[i + 1])) for i in range(0, len(edges), 2)]
-
-
 def _duration_samples(seconds: float, dt: float, *, minimum: int = 1) -> int:
     if seconds <= 0:
         return 0
@@ -120,7 +111,7 @@ def _find_run(
     """Первая True-серия длины >= min_length в полуинтервале [start, stop)."""
     if stop is None:
         stop = len(mask)
-    for a, b in _runs(mask):
+    for a, b in runs(mask):
         if b <= start or a >= stop:
             continue
         a = max(a, start)
@@ -197,7 +188,7 @@ def search_flight(
     # Удар — первая высокоускоренная серия после старта полёта, после которой
     # низкоускоренный свободный полёт уже не возобновляется до покоя.
     impact: int | None = None
-    for a, b in _runs(high_acc_mask):
+    for a, b in runs(high_acc_mask):
         if b <= settle_search_start or a >= settle_start:
             continue
         a = max(a, settle_search_start)
@@ -215,7 +206,7 @@ def search_flight(
         # конец последнего низкоускоренного участка перед покоем.
         low_runs = [
             (max(a, settle_search_start), min(b, settle_start))
-            for a, b in _runs(low_acc_mask)
+            for a, b in runs(low_acc_mask)
             if b > settle_search_start and a < settle_start
         ]
         if low_runs and low_runs[-1][1] > launch + min_flight_samples:

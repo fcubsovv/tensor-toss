@@ -1,37 +1,43 @@
-"""Offline passport and 3D replay for manually marked free-flight windows.
+"""Офлайн-паспорт и 3D-реплей по вручную размеченным окнам свободного полёта.
 
-Physics and fitting stay in `body`; this module only parses the analysis
-configuration, orchestrates the fit, and writes the local report artifacts:
-`passport.json`, `report.md` and a self-contained `viewer.html`.
+Физика и расчёт кадров — в `body`; этот модуль разбирает конфигурацию,
+оркестрирует фит и сохраняет локальные артефакты: `passport.json`,
+`report.md` и копию разметки `config.json`. Данные для 3D-плеера лежат
+в `passport.json` (ключ `replay`) и открываются `python -m tensor_toss --view`.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import math
-import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy.spatial.transform import Rotation
 
 from body import (
     fit_flights,
     jsonable,
     load_host_csv,
-    orientations,
-    shape_system,
-    to_components,
+    shape_residual,
+    window_orientation,
 )
 
-from ..ui.throw_viewer import render_html
+from .reporting import (
+    MAX_REPLAY_FRAMES,
+    body_report_payload,
+    fmt_matrix_lines,
+    fmt_vec,
+    round_rows,
+    round_values,
+    source_payload,
+    write_json_atomic,
+    write_text_atomic,
+)
 
 SCHEMA = "vpv.window_analysis.v1"
-# Ограничение размера HTML: при необходимости кадры прореживаются равномерно.
-MAX_REPLAY_FRAMES = 600
 REPLAY_TIME_DECIMALS = 5
 REPLAY_QUAT_DECIMALS = 6
 REPLAY_OMEGA_DECIMALS = 4
@@ -149,94 +155,23 @@ def _check_span_inside(
         )
 
 
-def _replay_window(flight, gyro_bias: np.ndarray) -> dict:
-    """Кадры для 3D-просмотра: относительное время, q (w,x,y,z) и omega_B."""
-    t = np.asarray(flight.t, float)
-    t_rel = t - t[0]
-    omega_b = flight.gyro[0] - gyro_bias[0]
-    rotations = orientations(t_rel, omega_b)
-    quat = Rotation.from_matrix(rotations).as_quat()[:, [3, 0, 1, 2]]
-    # Keep one quaternion hemisphere so nearby frames interpolate consistently.
-    for k in range(1, len(quat)):
-        if float(np.dot(quat[k], quat[k - 1])) < 0.0:
-            quat[k] = -quat[k]
-    if len(t_rel) > MAX_REPLAY_FRAMES:
-        keep = np.unique(np.linspace(
-            0, len(t_rel) - 1, MAX_REPLAY_FRAMES,
-        ).round().astype(int))
-        t_rel, quat, omega_b = t_rel[keep], quat[keep], omega_b[keep]
+def _window_replay_frames(t_rel: np.ndarray, omega_b: np.ndarray) -> dict:
+    """Кадры 3D-просмотра окна: относительное время, q (w,x,y,z) и omega_B."""
+    frames = window_orientation(
+        t_rel, omega_b, max_frames=MAX_REPLAY_FRAMES,
+    )
     return {
-        "t": [round(float(x), REPLAY_TIME_DECIMALS) for x in t_rel],
-        "q": [
-            [round(float(x), REPLAY_QUAT_DECIMALS) for x in row]
-            for row in quat
-        ],
-        "omega": [
-            [round(float(x), REPLAY_OMEGA_DECIMALS) for x in row]
-            for row in omega_b
-        ],
+        "t": round_values(frames.t, REPLAY_TIME_DECIMALS),
+        "q": round_rows(frames.q, REPLAY_QUAT_DECIMALS),
+        "omega": round_rows(frames.omega, REPLAY_OMEGA_DECIMALS),
     }
-
-
-def _relative_mounts(
-    sensor_ids: tuple[int, ...],
-    positions: np.ndarray,
-    rotations: np.ndarray,
-) -> list[dict]:
-    """Описание крепления датчиков относительно B (S0): p_i и поворот C_i."""
-    mounts = []
-    for row in range(1, len(sensor_ids)):
-        rotvec = Rotation.from_matrix(rotations[row].T).as_rotvec()
-        angle = float(np.linalg.norm(rotvec))
-        axis = rotvec / angle if angle > 1e-12 else np.zeros(3)
-        mounts.append({
-            "sensor_id": int(sensor_ids[row]),
-            "position_m": positions[row],
-            "distance_m": float(np.linalg.norm(positions[row])),
-            "rotation_from_B_deg": float(np.degrees(angle)),
-            "rotation_axis_in_B": axis,
-            "rotation_matrix_C": rotations[row],
-        })
-    return mounts
-
-
-def body_report_payload(
-    body,
-    sensor_ids: tuple[int, ...],
-) -> dict[str, Any]:
-    """Общий JSON-блок восстановленного тела для отчётов/просмотрщика."""
-    principal = body.principal()
-    rotations = body.sensors.rotations
-    positions = body.sensors.positions
-    cm = np.asarray(body.cm, float)
-    cm_from_sensors = [
-        rotations[row] @ (cm - positions[row])
-        for row in range(len(sensor_ids))
-    ]
-    return jsonable({
-        "inertia_trace1": body.inertia,
-        "principal_moments_trace1": principal.moments,
-        "principal_moments_ratio_to_max": (
-            principal.moments / max(float(principal.moments[-1]), 1e-30)
-        ),
-        "principal_axes_in_B": principal.axes,
-        "cm_m": cm,
-        "cm_distance_m": float(np.linalg.norm(cm)),
-        "sensor_ids": [int(sid) for sid in sensor_ids],
-        "sensor_positions_m": positions,
-        "sensor_rotations_C": rotations,
-        "cm_from_sensors_local_m": cm_from_sensors,
-        "relative_mounts": _relative_mounts(
-            sensor_ids, positions, rotations,
-        ),
-    })
 
 
 def build_window_report(
     csv_path: str | Path,
     config_path: str | Path,
 ) -> tuple[dict, dict]:
-    """Посчитать паспорт по включённым окнам и подготовить данные 3D-просмотра."""
+    """Посчитать паспорт по включённым окнам и данные 3D-просмотра."""
     csv_path = Path(csv_path)
     config = load_window_config(config_path)
     digest = hashlib.sha256(csv_path.read_bytes()).hexdigest()
@@ -266,20 +201,16 @@ def build_window_report(
         acc_bias=acc_bias,
     )
     body = fit.body
-    components = to_components(body.inertia)
 
     windows = []
     replay_windows = []
     for index, (spec, window_flight) in enumerate(
         zip(config.windows, window_flights),
     ):
-        t_rel = window_flight.t - window_flight.t[0]
-        omega_b = window_flight.gyro[0] - gyro_bias[0]
-        system = shape_system(t_rel, omega_b)
-        norm_system = float(np.linalg.norm(system))
-        residual = (
-            float(np.linalg.norm(system @ components) / norm_system)
-            if norm_system > 0.0 else None
+        t_rel = np.asarray(window_flight.t - window_flight.t[0], float)
+        omega_b = np.asarray(window_flight.gyro[0] - gyro_bias[0], float)
+        residual = shape_residual(
+            t_rel, omega_b, body.inertia, zero=None,
         )
         speeds = np.linalg.norm(omega_b, axis=1)
         windows.append({
@@ -295,23 +226,13 @@ def build_window_report(
             "included": bool(spec.include),
             "note": spec.note,
         })
-        replay_windows.append(_replay_window(window_flight, gyro_bias))
+        replay_windows.append(_window_replay_frames(t_rel, omega_b))
 
-    dt = float(np.median(np.diff(flight.t)))
     report: dict[str, Any] = {
         "schema": SCHEMA,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "title": config.title,
-        "source": {
-            "csv": csv_path.name,
-            "sha256": digest,
-            "sensor_ids": [int(sid) for sid in sensor_ids],
-            "sample_rate_hz": 1.0 / dt if dt > 0 else None,
-            "duration_s": t_max - t_min,
-            "t_start_s": t_min,
-            "t_end_s": t_max,
-            "samples": int(len(flight.t)),
-        },
+        "source": source_payload(csv_path, flight, sensor_ids, digest),
         "processing": {
             "body_frame": "оси и начало первого активного датчика (S0)",
             "rest_windows_s": [
@@ -339,6 +260,10 @@ def build_window_report(
             "diagnostics": fit.diagnostics,
         },
         "windows": windows,
+        "replay": {
+            "max_frames": MAX_REPLAY_FRAMES,
+            "windows": replay_windows,
+        },
         "limitations": [
             "Свободный полёт даёт только форму I/tr(I): абсолютный масштаб "
             "в кг·м² требует массы и маятника/трифиляра/крутильного эталона.",
@@ -354,29 +279,12 @@ def build_window_report(
         ],
     }
     report = jsonable(report)
-    payload = {
-        "report": report,
-        "replay": {
-            "max_frames": MAX_REPLAY_FRAMES,
-            "windows": replay_windows,
-        },
-    }
+    payload = {"report": report, "replay": report["replay"]}
     return report, payload
 
 
-def _fmt_vec(values, digits: int = 4) -> str:
-    return "(" + ", ".join(f"{float(x):.{digits}f}" for x in values) + ")"
-
-
-def _fmt_matrix(matrix, digits: int = 5) -> list[str]:
-    return [
-        "[" + ", ".join(f"{float(x):+.{digits}f}" for x in row) + "]"
-        for row in matrix
-    ]
-
-
 def format_window_report_markdown(report: dict) -> str:
-    """Краткий человекочитаемый отчёт рядом с `passport.json` и `viewer.html`."""
+    """Краткий человекочитаемый отчёт рядом с `passport.json`."""
     source = report["source"]
     processing = report["processing"]
     fit = report["fit"]
@@ -396,12 +304,12 @@ def format_window_report_markdown(report: dict) -> str:
         + processing["gyro_bias_method"]
         + "; "
         + "; ".join(
-            f"S{sid} {_fmt_vec(processing['gyro_bias_rad_s'][str(sid)], 5)}"
+            f"S{sid} {fmt_vec(processing['gyro_bias_rad_s'][str(sid)], 5)}"
             for sid in sensor_ids
         )
         + " рад/с",
         f"- acc bias: {processing['acc_bias_note']}",
-        "- артефакты: `passport.json` (числа), `viewer.html` (3D-просмотр), "
+        "- артефакты: `passport.json` (числа и данные 3D-просмотра), "
         "`report.md`, `config.json` (копия разметки окон)",
         "",
         "## Окна бросков",
@@ -429,31 +337,31 @@ def format_window_report_markdown(report: dict) -> str:
         "### Тензор инерции",
         "",
         "```text",
-        *_fmt_matrix(body["inertia_trace1"]),
+        *fmt_matrix_lines(body["inertia_trace1"]),
         "```",
         "",
-        f"- главные моменты: {_fmt_vec(body['principal_moments_trace1'])}",
+        f"- главные моменты: {fmt_vec(body['principal_moments_trace1'])}",
         "- отношения к максимальному: "
-        + _fmt_vec(body["principal_moments_ratio_to_max"]),
+        + fmt_vec(body["principal_moments_ratio_to_max"]),
         "- главные оси (столбцы, в B):",
         "```text",
-        *_fmt_matrix(body["principal_axes_in_B"]),
+        *fmt_matrix_lines(body["principal_axes_in_B"]),
         "```",
         "",
         "### Геометрия",
         "",
-        f"- ЦМ в B: {_fmt_vec(body['cm_m'])} м, "
+        f"- ЦМ в B: {fmt_vec(body['cm_m'])} м, "
         f"|c| = {body['cm_distance_m']:.4f} м",
-        f"- положения датчиков p_i в B: {_fmt_vec(body['sensor_positions_m'][0])}"
+        f"- положения датчиков p_i в B: {fmt_vec(body['sensor_positions_m'][0])}"
         + "".join(
-            f"; S{sid} {_fmt_vec(pos)} м"
+            f"; S{sid} {fmt_vec(pos)} м"
             for sid, pos in zip(
                 sensor_ids[1:], body["sensor_positions_m"][1:],
             )
         ),
         "- расстояние от каждого датчика до ЦМ (в его осях): "
         + "; ".join(
-            f"S{sid} {_fmt_vec(vec)} м"
+            f"S{sid} {fmt_vec(vec)} м"
             for sid, vec in zip(
                 sensor_ids, body["cm_from_sensors_local_m"],
             )
@@ -467,10 +375,10 @@ def format_window_report_markdown(report: dict) -> str:
             f"- |p| = {mount['distance_m']:.4f} м, "
             f"поворот B→S{mount['sensor_id']}: "
             f"{mount['rotation_from_B_deg']:.2f}° вокруг оси в B "
-            f"{_fmt_vec(mount['rotation_axis_in_B'])}",
+            f"{fmt_vec(mount['rotation_axis_in_B'])}",
             f"- матрица C (B→S{mount['sensor_id']}):",
             "```text",
-            *_fmt_matrix(mount["rotation_matrix_C"]),
+            *fmt_matrix_lines(mount["rotation_matrix_C"]),
             "```",
         ]
     lines += [
@@ -493,19 +401,15 @@ def format_window_report_markdown(report: dict) -> str:
         "",
         "## 3D-просмотр",
         "",
-        "Откройте `viewer.html` в браузере: окна выбираются на шкале времени "
-        "или в списке справа; сцена показывает восстановленное тело (корпуса "
-        "S0/S1, ЦМ, главные оси, эллипсоид инерции) и его вращение по "
-        "интегрированной угловой скорости выбранного окна.",
+        "Откройте `passport.json` Python-плеером: "
+        "`PYTHONPATH=host:. python3 -m tensor_toss --view passport.json`. "
+        "Окна выбираются на шкале времени или в списке справа; сцена "
+        "показывает восстановленное тело (корпуса S0/S1, ЦМ, главные оси, "
+        "эллипсоид инерции) и его вращение по интегрированной угловой "
+        "скорости выбранного окна.",
         "",
     ]
     return "\n".join(lines)
-
-
-def _write_text(path: Path, text: str) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
 
 
 def write_window_report(
@@ -513,21 +417,16 @@ def write_window_report(
     config_path: str | Path,
     out_dir: str | Path,
 ) -> tuple[dict, dict[str, Path]]:
-    """Посчитать отчёт и сохранить `passport.json`, `report.md`, `viewer.html`."""
-    report, payload = build_window_report(csv_path, config_path)
+    """Посчитать отчёт и сохранить `passport.json`, `report.md`, `config.json`."""
+    report, _ = build_window_report(csv_path, config_path)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     paths = {
         "config": out / "config.json",
         "passport": out / "passport.json",
         "markdown": out / "report.md",
-        "viewer": out / "viewer.html",
     }
-    _write_text(paths["config"], Path(config_path).read_text(encoding="utf-8"))
-    _write_text(
-        paths["passport"],
-        json.dumps(report, ensure_ascii=False, indent=2) + "\n",
-    )
-    _write_text(paths["markdown"], format_window_report_markdown(report))
-    _write_text(paths["viewer"], render_html(payload))
+    write_text_atomic(paths["config"], Path(config_path).read_text(encoding="utf-8"))
+    write_json_atomic(paths["passport"], report)
+    write_text_atomic(paths["markdown"], format_window_report_markdown(report))
     return report, paths

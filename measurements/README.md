@@ -9,6 +9,7 @@
 | `A/throw_002.bin` | серия бросков T2, поток START/DATA/STOP из flash | 12 окон свободного полёта (T2_04 исключено) |
 | `A/pendulum_161mm.csv` | маятник, ось 1 | `ω0`, ось и масштаб |
 | `A/pendulum_2_160mm.csv` | маятник, ось 2 | `ω0`, ось и масштаб |
+| `A/series/throw_101.bin` … `A/series/throw_507.bin` | 41 запись серий `throw_1**` … `throw_5**` | анализ формы в [`../reports/A/throw_series_report.md`](../reports/A/throw_series_report.md) |
 | `reference/throw2.csv` | старая независимая запись бросков | сверка формы и геометрии |
 
 Числа `161` и `160` мм в именах маятников — только исходные имена файлов:

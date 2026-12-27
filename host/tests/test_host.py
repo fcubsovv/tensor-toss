@@ -36,6 +36,7 @@ from tensor_toss.experiment.window_report import (
     write_window_report,
 )
 from tensor_toss.model.attitude import AttitudeEstimator
+from tensor_toss.ui.playback import PlaybackData
 
 
 class _DummyTransport(Transport):
@@ -971,14 +972,29 @@ def test_window_report_export():
         true_norm = np.linalg.eigvalsh(I_true) / np.trace(I_true)
         got = np.array(report["fit"]["body"]["principal_moments_trace1"])
         assert np.max(np.abs(got - true_norm)) < 0.01, (got, true_norm)
-        for key in ("config", "passport", "markdown", "viewer"):
+        for key in ("config", "passport", "markdown"):
             assert paths[key].is_file() and paths[key].stat().st_size > 0
+        assert "viewer" not in paths
+        assert not (out / "viewer.html").exists()
         assert paths["config"].read_text(encoding="utf-8") == config_path.read_text(encoding="utf-8")
-        html = paths["viewer"].read_text(encoding="utf-8")
-        assert "__THROW_DATA__" not in html
-        assert "Synthetic <windows>" not in html
-        assert "Synthetic \\u003cwindows>" in html  # payload stays script-safe
         assert json.loads(paths["passport"].read_text(encoding="utf-8")) == report
+        replay = report["replay"]
+        assert replay["max_frames"] == 600
+        assert len(replay["windows"]) == 2
+        for frame in replay["windows"]:
+            n = len(frame["t"])
+            assert 0 < n <= replay["max_frames"]
+            assert len(frame["q"]) == n and len(frame["omega"]) == n
+            q = np.asarray(frame["q"], float)
+            assert np.allclose(np.linalg.norm(q, axis=1), 1.0, atol=1e-5)
+        playback = PlaybackData(report)
+        assert not playback.auto
+        assert playback.window_at(0.2) == 0
+        assert playback.window_at(2.0) == -1
+        frame = playback.frame_at(0.2, 0)
+        assert np.isfinite((
+            frame.q.w, frame.q.x, frame.q.y, frame.q.z, frame.omega.x,
+        )).all()
 
         # Excluded windows remain in the report without entering the fit.
         bad_config = root / "bad.json"
@@ -1139,6 +1155,7 @@ def test_replay_report_export():
             assert np.allclose(np.linalg.norm(q, axis=1), 1.0, atol=1e-5)
             bq = np.asarray(frame["box_q"], float)
             # Бокс вращается вместе с датчиками: box_q совпадает с q.
+            assert frame["box_q"] == frame["q"]
             assert np.all(
                 np.abs(np.sum(q * bq, axis=1)) > 0.99999,
             )
@@ -1163,6 +1180,7 @@ def test_replay_report_export():
         assert np.allclose(np.linalg.norm(tq, axis=1), 1.0, atol=1e-5)
         bq = np.asarray(timeline["box_q"], float)
         assert np.allclose(np.linalg.norm(bq, axis=1), 1.0, atol=1e-5)
+        assert timeline["box_q"] == timeline["q"]
         assert np.all(
             np.abs(np.sum(tq * bq, axis=1)) > 0.9999,
         )
@@ -1203,23 +1221,26 @@ def test_replay_report_export():
         out = root / "auto"
         report2, paths = write_replay_report(csv_path, out)
         assert report2["schema"] == "vpv.replay.v1"
-        for key in ("report", "markdown", "viewer"):
+        for key in ("report", "markdown"):
             assert paths[key].is_file() and paths[key].stat().st_size > 0
+        assert "viewer" not in paths
+        assert not (out / "viewer.html").exists()
         assert json.loads(paths["report"].read_text(encoding="utf-8")) == report2
+        assert report2["replay"]["mode"] == "auto"
+        assert len(report2["replay"]["windows"]) == 2
+        assert len(report2["replay"]["timeline"]["t"]) == nt
         markdown = paths["markdown"].read_text(encoding="utf-8")
         assert "3D-реплей" in markdown and "capture.csv" in markdown
         assert "| 2 |" in markdown and "покой" in markdown
-        html = paths["viewer"].read_text(encoding="utf-8")
-        assert "__THROW_DATA__" not in html
-        assert "panCameraByPixels" in html
-        assert "ПКМ / Shift+ЛКМ" in html
-        marker = '<script id="throw-data" type="application/json">'
-        start = html.index(marker) + len(marker)
-        embedded = json.loads(html[start:html.index("</script>", start)])
-        assert embedded["report"] == report2
-        assert embedded["replay"]["mode"] == "auto"
-        assert len(embedded["replay"]["windows"]) == 2
-        assert len(embedded["replay"]["timeline"]["t"]) == nt
+        playback = PlaybackData(report2)
+        assert playback.auto and playback.timeline is not None
+        assert len(playback.window_paths) == 2
+        first_start = report2["windows"][0]["start_s"]
+        assert playback.window_at(first_start + 0.01) == 0
+        frame = playback.frame_at(first_start, 0)
+        assert np.isfinite((
+            frame.q.w, frame.q.x, frame.q.y, frame.q.z, frame.omega.x,
+        )).all()
 
         # Паспорт подставляет acc-калибровку, геометрию и масштаб бокса.
         passport = root / "passport.json"
@@ -1268,7 +1289,28 @@ def test_replay_report_export():
             ])
         assert code == 0
         assert "replay windows=2 included=2" in stdout.getvalue()
-        assert (cli_out / "viewer.html").is_file()
+        assert (cli_out / "replay.json").is_file()
+        assert not (cli_out / "viewer.html").exists()
+
+        from tensor_toss.ui import playback as playback_ui
+        original_run = playback_ui.run_playback
+        opened = []
+        playback_ui.run_playback = opened.append
+        try:
+            assert live.main(["--view", str(cli_out / "replay.json")]) == 0
+            assert opened and opened[0]["schema"] == "vpv.replay.v1"
+            assert len(opened[0]["replay"]["timeline"]["t"]) == nt
+        finally:
+            playback_ui.run_playback = original_run
+        empty_report = root / "empty.json"
+        empty_report.write_text("{}", encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert live.main(["--view", str(root / "missing.json")]) == 1
+            assert live.main(["--view", str(empty_report)]) == 1
+            assert live.main([
+                "--view", str(cli_out / "replay.json"),
+                "--replay", str(csv_path), "--out-dir", str(root / "x"),
+            ]) == 2
 
         cli_small = root / "cli_small"
         with contextlib.redirect_stdout(io.StringIO()):

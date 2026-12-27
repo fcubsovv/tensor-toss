@@ -11,7 +11,7 @@ from __future__ import annotations
 import numpy as np
 
 from ..core.kinematics import orientations
-from ..core.tensor import INERTIA_BASIS, from_components
+from ..core.tensor import INERTIA_BASIS, from_components, to_components
 
 SHAPE_RANK_REL_TOL = 1e-3
 CONDITION_FLOOR = 1e-15
@@ -29,6 +29,22 @@ def shape_system(t: np.ndarray, omega: np.ndarray) -> np.ndarray:
     columns = np.einsum("nij,naj->nia", R, basis_momentum)
     centered = columns - columns.mean(axis=0)
     return centered.reshape(-1, 6)
+
+
+def shape_residual(
+    t: np.ndarray,
+    omega: np.ndarray,
+    inertia: np.ndarray,
+    *,
+    zero: float | None = 1.0,
+) -> float | None:
+    """Относительная невязка окна против заданного тензора I (tr не важен)."""
+    system = shape_system(t, omega)
+    norm = float(np.linalg.norm(system))
+    if norm <= 0.0:
+        return zero
+    components = to_components(np.asarray(inertia, float))
+    return float(np.linalg.norm(system @ components) / norm)
 
 
 def identify_shape(

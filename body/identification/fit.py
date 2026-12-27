@@ -14,14 +14,15 @@ import numpy as np
 from ..core.flight import MIN_FLIGHT_SAMPLES, Flight
 from ..core.kinematics import rotation_from_vectors
 from ..core.model import Body, SensorArray
+from ..core.numeric import (
+    DEFAULT_SAVGOL_TIME_S,
+    MIN_SAVGOL_WINDOW,
+    rms,
+)
 from .geometry import identify_geometry
 from .inertia import identify_shape
 
 DEFAULT_TRIM_S = 0.0
-# Ширина сглаживания производной угловой скорости задаётся временем,
-# а не числом отсчётов, чтобы не зависеть от ODR.
-DEFAULT_SAVGOL_TIME_S = 0.04
-MIN_SAVGOL_WINDOW = 5
 
 
 @dataclass(frozen=True)
@@ -30,11 +31,6 @@ class FlightFit:
 
     body: Body
     diagnostics: dict
-
-
-def _rms(values: np.ndarray) -> float:
-    """СКО всех элементов массива."""
-    return float(np.sqrt(np.mean(np.square(values))))
 
 
 def _default_savgol_window(flights: list[Flight]) -> int:
@@ -137,7 +133,7 @@ def fit_flights(
 
     rotation_parts = [(gyro[i] - gyro[0]).ravel()
                       for _, gyro, _ in converted for i in range(1, m)]
-    rotation_residual = (_rms(np.concatenate(rotation_parts))
+    rotation_residual = (rms(np.concatenate(rotation_parts))
                          if rotation_parts else 0.0)
     body = Body(I, mass=None, cm=cm, sensors=SensorArray(rotations, positions))
     diagnostics = {

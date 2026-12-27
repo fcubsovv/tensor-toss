@@ -1,6 +1,14 @@
 """Сегментация опытов, накопление кампании и отчёты."""
 
 from .campaign import Campaign, PendulumRecord
+from .replay import (
+    ReplayFrames,
+    ReplayOrientation,
+    ReplayTimeline,
+    replay_frames,
+    replay_timeline,
+    window_orientation,
+)
 from .report import build_report, format_markdown, jsonable
 from .segment import (
     FlightSegmentConfig,
@@ -26,13 +34,19 @@ __all__ = [
     "FlightSegmentConfig",
     "OscillationSegmentConfig",
     "PendulumRecord",
+    "ReplayFrames",
+    "ReplayOrientation",
+    "ReplayTimeline",
     "Segment",
     "SegmentSearch",
     "build_report",
     "detect_flights",
     "format_markdown",
     "jsonable",
+    "replay_frames",
+    "replay_timeline",
     "search_flight",
     "search_oscillation",
+    "window_orientation",
     "window_shape_residual",
 ]

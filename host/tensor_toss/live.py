@@ -75,13 +75,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--import", dest="import_file", metavar="PATH",
                    help="import an existing recording .bin into reports and exit")
     p.add_argument("--analyze-windows", metavar="CSV",
-                   help="fit marked flight windows from CSV and build JSON/MD/HTML report")
+                   help="fit marked flight windows from CSV and write JSON/MD report")
     p.add_argument("--windows-config", metavar="JSON",
                    help="window/rest configuration for --analyze-windows")
     p.add_argument("--out-dir", metavar="DIR",
                    help="output directory for --analyze-windows/--replay")
     p.add_argument("--replay", metavar="CSV",
-                   help="auto-detect flights in CSV and build JSON/MD/HTML replay")
+                   help="auto-detect flights in CSV and write JSON/MD replay report")
     p.add_argument("--passport", metavar="JSON",
                    help="optional body passport for --replay (acc calibration, geometry)")
     p.add_argument(
@@ -89,6 +89,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="sliding inertia-shape approximation window for --replay "
              f"(default: {DEFAULT_WINDOW_S:g} s)",
     )
+    p.add_argument("--view", metavar="REPORT",
+                   help="open saved passport.json/replay.json in Python 3D viewer")
     return p
 
 
@@ -431,6 +433,18 @@ def _run_replay(args) -> int:
     return 0
 
 
+def _run_view(args) -> int:
+    from .ui.playback import load_playback_report, run_playback
+
+    try:
+        report = load_playback_report(args.view)
+        run_playback(report)
+    except (OSError, ValueError, RuntimeError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _validate_args(args) -> str | None:
     if args.refresh <= 0:
         return "--refresh must be positive"
@@ -471,6 +485,7 @@ def _validate_args(args) -> str | None:
             (args.import_file, "--import"),
             (args.analyze_windows, "--analyze-windows"),
             (args.replay, "--replay"),
+            (args.view, "--view"),
         ) if enabled
     ]
     if len(modes) > 1:
@@ -488,6 +503,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_analyze_windows(args)
     if args.replay:
         return _run_replay(args)
+    if args.view:
+        return _run_view(args)
     if args.flash_list:
         return _run_flash_list(args)
     if args.flash_get:
