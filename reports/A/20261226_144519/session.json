@@ -1,0 +1,28 @@
+{
+  "schema": "vpv.experiment_session.v1",
+  "body_id": "A",
+  "started_at": "2026-12-26T14:45:19+00:00",
+  "device": {
+    "sensor_ids": [
+      0,
+      1
+    ],
+    "sensor_count": 2,
+    "sensor_mask": 3,
+    "odr_hz": 800.0,
+    "acc_range": 12,
+    "gyr_range": 0,
+    "acc_filter": 2,
+    "gyr_filter": 2,
+    "fifo_time": false
+  },
+  "raw_csv": "raw.csv",
+  "events": "events.jsonl",
+  "source": {
+    "kind": "flash",
+    "name": "rec_013.bin",
+    "file": "source.bin",
+    "bytes": 68944
+  },
+  "finished_at": "2026-12-26T14:45:19+00:00"
+}

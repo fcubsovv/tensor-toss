@@ -26,13 +26,14 @@ from ..config import (
     DEFAULT_RAW_FLUSH_S,
     DEFAULT_REPORTS_DIR,
     DEFAULT_SEARCH_INTERVAL_S,
+    DEFAULT_SENSOR_LOST_S,
     DEFAULT_STATIC_WINDOW_S,
 )
 from ..device import protocol
 from .store import ExperimentStore, utc_now
-from ..model.calibration import static_bias
+from ..model.calibration import RAW_GRAVITY_WARN_M_S2, static_bias
 from ..model.math3d import Vec3
-from ..model.noise import limits_for_odr
+from ..model.noise import G0, limits_for_odr
 
 MIN_CALIBRATION_SAMPLES = 5
 
@@ -46,6 +47,7 @@ class ExperimentConfig:
     static_window_s: float = DEFAULT_STATIC_WINDOW_S
     search_interval_s: float = DEFAULT_SEARCH_INTERVAL_S
     raw_flush_s: float = DEFAULT_RAW_FLUSH_S
+    sensor_lost_s: float = DEFAULT_SENSOR_LOST_S
     throw_segment: FlightSegmentConfig = field(default_factory=FlightSegmentConfig)
     oscillation_segment: OscillationSegmentConfig = field(
         default_factory=OscillationSegmentConfig
@@ -96,8 +98,13 @@ class CaptureBuffer:
     def flight(self, required_ids: Iterable[int] | None = None):
         if self.t0_us is None:
             raise ValueError("capture is empty")
+        required = None if required_ids is None else tuple(int(x) for x in required_ids)
+        if required is not None and not required:
+            raise ValueError("no active sensors")
         channels = {}
         for sid, items in self._channels.items():
+            if required is not None and int(sid) not in required:
+                continue
             acc_items = [(t, acc) for t, acc, _ in items if acc is not None]
             gyro_items = [(t, gyro) for t, _, gyro in items if gyro is not None]
             if len(acc_items) < 2 or len(gyro_items) < 2:
@@ -118,10 +125,12 @@ class CaptureBuffer:
                 np.interp(t, t_gyr, a_gyr[:, j]) for j in range(3)
             ])
             channels[int(sid)] = ((t - self.t0_us) * 1e-6, acc, gyro)
-        if required_ids is not None:
-            missing = [sid for sid in required_ids if sid not in channels]
+        if required is not None:
+            missing = [sid for sid in required if sid not in channels]
             if missing:
                 raise ValueError(f"missing complete samples for sensors {missing}")
+        if not channels:
+            raise ValueError("capture has no complete sensor channels")
         return flight_from_channels(channels)
 
 
@@ -161,6 +170,10 @@ class Experiment:
         self.info = info
         self.config = config or ExperimentConfig()
         self.sensor_ids = protocol.active_sensor_ids(info)
+        self.lost_sensor_ids: list[int] = []
+        self._last_seen_us: dict[int, float] = {}
+        self._stream_first_us: float | None = None
+        self._stream_last_us: float | None = None
         device_info = {
             "sensor_ids": list(self.sensor_ids),
             "sensor_count": info.sensor_count,
@@ -241,10 +254,38 @@ class Experiment:
         """Consume one batch of (t_us, acc, gyro) samples for sensor sid."""
         if self._closed:
             return
+        sid = int(sid)
+        batch_last = None
         for t_us, acc, gyro in samples:
+            t_us = float(t_us)
             self.store.write_raw(sid, t_us, acc, gyro)
             if self._capture is not None:
                 self._capture.add(sid, t_us, acc, gyro)
+            if batch_last is None or t_us > batch_last:
+                batch_last = t_us
+        if batch_last is not None:
+            timeout_us = float(self.config.sensor_lost_s) * 1e6
+            if (self._stream_last_us is not None and timeout_us > 0
+                    and batch_last - self._stream_last_us > timeout_us):
+                # Global pause in the stream: shift liveness clocks so a pause
+                # is not mistaken for one particular sensor dying.
+                gap = batch_last - self._stream_last_us
+                if self._stream_first_us is not None:
+                    self._stream_first_us += gap
+                for key, value in list(self._last_seen_us.items()):
+                    self._last_seen_us[key] = value + gap
+            if self._stream_first_us is None:
+                self._stream_first_us = batch_last
+            self._stream_last_us = (
+                batch_last if self._stream_last_us is None
+                else max(self._stream_last_us, batch_last)
+            )
+            if sid in self.sensor_ids:
+                previous = self._last_seen_us.get(sid)
+                self._last_seen_us[sid] = (
+                    batch_last if previous is None else max(previous, batch_last)
+                )
+            self._update_sensor_liveness()
         self.store.maybe_flush()
         if self._capture is not None:
             self._process_capture()
@@ -259,6 +300,42 @@ class Experiment:
         self._closed = True
 
     # ---- capture state machine ------------------------------------------
+    def _update_sensor_liveness(self) -> None:
+        """Drop sensors that stopped delivering data (e.g. a dead IMU)."""
+        timeout_us = float(self.config.sensor_lost_s) * 1e6
+        if timeout_us <= 0 or self._stream_last_us is None or not self.sensor_ids:
+            return
+        lost = []
+        for sid in self.sensor_ids:
+            last = self._last_seen_us.get(sid)
+            age = (
+                self._stream_last_us - self._stream_first_us
+                if last is None
+                else self._stream_last_us - last
+            )
+            if age >= timeout_us:
+                lost.append(sid)
+        if lost:
+            self._mark_sensors_lost(lost, reason="timeout")
+
+    def _mark_sensors_lost(self, lost: Iterable[int], *, reason: str) -> None:
+        wanted = {int(sid) for sid in lost}
+        lost = [sid for sid in self.sensor_ids if sid in wanted]
+        if not lost:
+            return
+        self.sensor_ids = tuple(sid for sid in self.sensor_ids if sid not in lost)
+        self.lost_sensor_ids.extend(lost)
+        self.store.event(
+            "sensor_lost",
+            sensors=lost,
+            remaining=list(self.sensor_ids),
+            reason=reason,
+            stream_time_us=self._stream_last_us,
+        )
+        remaining = ", ".join(f"S{sid}" for sid in self.sensor_ids) or "none"
+        self.status = f"sensor(s) {lost} lost; active: {remaining}"
+        self._save_summary()
+
     def _arm(self, kind: str, meta: dict) -> None:
         if self._capture is not None:
             self._cancel_capture("re-armed")
@@ -293,6 +370,9 @@ class Experiment:
         if kind == "calibration":
             if capture.duration_s >= self.config.static_window_s:
                 self._finish_calibration(capture)
+            return
+        if not self.sensor_ids:
+            self._fail_capture("no active sensors")
             return
         if capture.t1_us < self._next_check_us:
             return
@@ -348,15 +428,28 @@ class Experiment:
     def _finish_calibration(self, capture: CaptureBuffer) -> None:
         gyro_bias: dict[int, np.ndarray] = {}
         acc_bias: dict[int, np.ndarray] = {}
+        raw_gravity: dict[int, float] = {}
+        warnings: list[str] = []
         limits = limits_for_odr(self.info.odr_hz)
+        usable = []
         for sid in self.sensor_ids:
             samples = capture.samples(sid)
             acc = np.array([a for _, a, _ in samples if a is not None], float)
             gyro = np.array([g for _, _, g in samples if g is not None], float)
             if (len(acc) < MIN_CALIBRATION_SAMPLES
                     or len(gyro) < MIN_CALIBRATION_SAMPLES):
-                self._fail_capture(f"sensor {sid}: too few static samples")
-                return
+                continue
+            usable.append(sid)
+        if not usable:
+            self._fail_capture("no sensor data in static window")
+            return
+        missing = [sid for sid in self.sensor_ids if sid not in usable]
+        if missing:
+            self._mark_sensors_lost(missing, reason="no static data")
+        for sid in usable:
+            samples = capture.samples(sid)
+            acc = np.array([a for _, a, _ in samples if a is not None], float)
+            gyro = np.array([g for _, _, g in samples if g is not None], float)
             if (np.max(np.std(acc, axis=0)) > limits.rest_acc_std
                     or np.max(np.std(gyro, axis=0)) > limits.rest_gyro_std):
                 self._fail_capture(f"sensor {sid}: body is not still")
@@ -368,6 +461,13 @@ class Experiment:
             gb, ab = bias
             gyro_bias[sid] = np.array(gb, float)
             acc_bias[sid] = np.array(ab, float)
+            mean_norm = float(abs(Vec3(*acc.mean(axis=0))))
+            raw_gravity[sid] = mean_norm
+            if abs(mean_norm - G0) > RAW_GRAVITY_WARN_M_S2:
+                warnings.append(
+                    f"sensor {sid}: raw |a|={mean_norm:.3f} m/s^2 "
+                    f"(g={G0:.3f})"
+                )
         self.gyro_bias = gyro_bias
         self.acc_bias = acc_bias
         self.campaign.set_calibration(self.gyro_bias, self.acc_bias)
@@ -378,19 +478,25 @@ class Experiment:
             "captured_at": self._capture_started_at,
             "finished_at": utc_now(),
             "window_s": capture.duration_s,
-            "sensor_ids": list(self.sensor_ids),
+            "sensor_ids": list(usable),
             "gyro_bias_rad_s": {
                 str(sid): _json_vector(vec) for sid, vec in self.gyro_bias.items()
             },
             "acc_bias_m_s2": {
                 str(sid): _json_vector(vec) for sid, vec in self.acc_bias.items()
             },
+            "raw_acc_norm_m_s2": {
+                str(sid): float(value) for sid, value in raw_gravity.items()
+            },
+            "warnings": warnings,
             "files": files,
         }
         self.calibration_meta = meta
         self.store.write_json("calibration.json", meta)
         self.store.event("calibration_done", **meta)
-        self.status = f"calibrated {len(self.sensor_ids)} sensor(s)"
+        self.status = f"calibrated {len(usable)} sensor(s)"
+        if warnings:
+            self.status += f"; warning: {warnings[0]}"
         self._capture = None
         self._capture_kind = None
         self._capture_meta = {}
@@ -469,7 +575,11 @@ class Experiment:
             return
         self._n_pendulum += 1
         name = f"pendulum_{self._n_pendulum:03d}"
-        record = PendulumRecord(name, fit, mass, distance)
+        axis_ids = cal_window.sensor_ids or raw_flight.sensor_ids
+        sensor_id = None if axis_ids is None else int(axis_ids[0])
+        record = PendulumRecord(
+            name, fit, mass, distance, sensor_id=sensor_id,
+        )
         try:
             moment = record.moment()
         except Exception as exc:

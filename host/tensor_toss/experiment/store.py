@@ -77,10 +77,15 @@ class ExperimentStore:
         self.write_json("session.json", self._session)
         self.event("session_started", device=device_info or {})
 
-    def event(self, name: str, **payload) -> None:
-        record = {"time": utc_now(), "event": name, **payload}
+    def event(self, event_name: str, **payload) -> None:
+        record = {"time": utc_now(), "event": event_name, **payload}
         self._events.write(json.dumps(record, ensure_ascii=False) + "\n")
         self._events.flush()
+
+    def annotate_session(self, **fields) -> None:
+        """Attach source/import metadata to session.json."""
+        self._session.update(fields)
+        self.write_json("session.json", self._session)
 
     def write_raw(self, sid: int, t_us: float, acc, gyro) -> None:
         self._raw_writer.writerow(sample_row(t_us, sid, acc, gyro))
