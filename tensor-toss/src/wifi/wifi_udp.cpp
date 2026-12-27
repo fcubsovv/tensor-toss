@@ -1,5 +1,7 @@
 #include "wifi_udp.h"
 
+#include <string.h>
+
 bool WifiUdp::begin(const char* ssid, const char* password, uint16_t port,
                     uint32_t reconnectIntervalMs) {
   if (ssid == nullptr || ssid[0] == '\0') return false;
@@ -71,6 +73,10 @@ void WifiUdp::maintain() {
     Serial.print(ip.toString());
     Serial.print(" port ");
     Serial.println(port_);
+    Serial.printf("# heap: free=%u min_free=%u max_alloc=%u\n",
+                  static_cast<unsigned>(ESP.getFreeHeap()),
+                  static_cast<unsigned>(ESP.getMinFreeHeap()),
+                  static_cast<unsigned>(ESP.getMaxAllocHeap()));
     return;
   }
 
@@ -135,15 +141,23 @@ bool WifiUdp::sendTo(IPAddress ip, uint16_t port, const uint8_t* data,
 }
 
 size_t UdpReply::write(uint8_t c) {
-  if (len_ < sizeof(buf_)) buf_[len_++] = static_cast<char>(c);
-  return 1;
+  return write(&c, 1);
 }
 
 size_t UdpReply::write(const uint8_t* data, size_t len) {
-  for (size_t i = 0; i < len && len_ < sizeof(buf_); ++i) {
-    buf_[len_++] = static_cast<char>(data[i]);
+  // Long diagnostics are split at datagram boundaries; the host link is a
+  // byte stream, so text lines and binary packets reassemble transparently.
+  size_t written = 0;
+  while (written < len) {
+    const size_t space = sizeof(buf_) - len_;
+    size_t chunk = len - written;
+    if (chunk > space) chunk = space;
+    memcpy(buf_ + len_, data + written, chunk);
+    len_ += chunk;
+    written += chunk;
+    if (len_ == sizeof(buf_)) flush();
   }
-  return len;
+  return written;
 }
 
 void UdpReply::flush() {

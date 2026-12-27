@@ -15,15 +15,20 @@ from ..scaling.oscillation import AxisMoment, Oscillation, physical_pendulum
 
 @dataclass(frozen=True)
 class PendulumRecord:
-    """Один опыт с физическим маятником: колебание, масса и плечо."""
+    """Один опыт с физическим маятником: колебание, масса и плечо.
+
+    sensor_id — физический датчик, в осях которого записана ось колебания;
+    None означает, что ось уже задана в осях тела B.
+    """
 
     label: str
     fit: Oscillation
     mass_kg: float
     distance_m: float
+    sensor_id: int | None = None
 
     def moment(self) -> AxisMoment:
-        """Момент относительно ЦМ вдоль оси колебания."""
+        """Момент относительно ЦМ вдоль оси колебания (в осях датчика)."""
         measured = physical_pendulum(
             self.fit,
             self.mass_kg,
@@ -76,17 +81,39 @@ class Campaign:
         self.pendulums.append(record)
 
     @staticmethod
-    def _sensor_ids(flights: list[Flight]) -> tuple[int, ...]:
-        ids = flights[0].sensor_ids
-        if ids is None:
-            ids = tuple(range(flights[0].n_sensors))
-        for flight in flights:
-            other = flight.sensor_ids
-            if other is None:
-                other = tuple(range(flight.n_sensors))
-            if other != ids:
-                raise ValueError("all flights must use the same sensor_ids")
-        return ids
+    def _flight_ids(flight: Flight) -> tuple[int, ...]:
+        ids = flight.sensor_ids
+        return tuple(range(flight.n_sensors)) if ids is None else ids
+
+    @classmethod
+    def _common_sensor_ids(cls, flights: list[Flight]) -> tuple[int, ...]:
+        """Общие датчики всех бросков в порядке первого окна.
+
+        Если один из датчиков отказал посреди кампании, старые и новые окна
+        приводятся к общему подмножеству — форма и ЦМ считаются по оставшимся.
+        """
+        if not flights:
+            return ()
+        common = cls._flight_ids(flights[0])
+        for flight in flights[1:]:
+            other = set(cls._flight_ids(flight))
+            common = tuple(sid for sid in common if sid in other)
+        if not common:
+            raise ValueError("flights have no common sensors")
+        return common
+
+    @classmethod
+    def _subset_flight(cls, flight: Flight, ids: tuple[int, ...]) -> Flight:
+        own = cls._flight_ids(flight)
+        if own == ids:
+            return flight
+        rows = [own.index(sid) for sid in ids]
+        return Flight(
+            flight.t,
+            flight.gyro[rows],
+            flight.acc[rows],
+            ids,
+        )
 
     @staticmethod
     def _bias_array(
@@ -106,13 +133,36 @@ class Campaign:
         """Пересчитать общую форму I_C по всем накопленным броскам."""
         if not self.flights:
             return None
-        ids = self._sensor_ids(self.flights)
+        ids = self._common_sensor_ids(self.flights)
+        flights = [self._subset_flight(f, ids) for f in self.flights]
         return fit_flights(
-            self.flights,
+            flights,
             rotations=rotations,
             gyro_bias=self._bias_array(self.gyro_bias, ids),
             acc_bias=self._bias_array(self.acc_bias, ids),
         )
+
+    def _moment_in_body(
+        self,
+        record: PendulumRecord,
+        shape: Body,
+        common_ids: tuple[int, ...],
+    ) -> AxisMoment:
+        moment = record.moment()
+        if record.sensor_id is None:
+            return moment
+        if shape.sensors is None or record.sensor_id not in common_ids:
+            raise ValueError(
+                f"pendulum sensor {record.sensor_id} is not in shape sensors "
+                f"{common_ids}"
+            )
+        row = common_ids.index(record.sensor_id)
+        rotation = shape.sensors.rotations[row]
+        axis = np.asarray(moment.axis, float) @ rotation
+        norm = float(np.linalg.norm(axis))
+        if norm > 0:
+            axis = axis / norm
+        return AxisMoment(axis, moment.moment, moment.sigma, moment.label)
 
     def fit_absolute(self, shape: Body | None = None) -> ScaleResult | None:
         """Привязать абсолютный масштаб по накопленным измерениям маятника."""
@@ -123,7 +173,11 @@ class Campaign:
             shape = shape_fit.body
         if not self.pendulums:
             return None
-        moments = [record.moment() for record in self.pendulums]
+        common_ids = self._common_sensor_ids(self.flights)
+        moments = [
+            self._moment_in_body(record, shape, common_ids)
+            for record in self.pendulums
+        ]
         return scale_inertia(shape, moments, mass=self.effective_mass())
 
     def effective_mass(self) -> float | None:

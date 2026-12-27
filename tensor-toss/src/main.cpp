@@ -4,6 +4,7 @@
 #include "config.h"
 #include "packet_sink.h"
 #include "recorder/recorder.h"
+#include "storage/local_store.h"
 #include "wifi/wifi_udp.h"
 
 namespace {
@@ -17,6 +18,7 @@ public:
 };
 
 Recorder recorder;
+LocalStore flashStore;
 WifiUdp wifi;
 SerialSink serialSink;
 constexpr size_t kCommandMax = 160;
@@ -37,7 +39,7 @@ void pollSerial() {
       if (lineLen > 0) {
         lineBuf[lineLen] = '\0';
         lineLen = 0;
-        if (handleCommand(lineBuf, recorder, &serialSink, Serial)) {
+        if (handleCommand(lineBuf, recorder, &serialSink, flashStore, Serial)) {
           rebootNow();
         }
       }
@@ -52,10 +54,53 @@ void pollWifi() {
   const int n = wifi.poll(buf, sizeof(buf) - 1);
   if (n <= 0) return;
   buf[n] = '\0';
-  UdpReply reply(wifi, wifi.peerIp(), wifi.peerPort());
-  const bool reboot = handleCommand(buf, recorder, &wifi, reply);
+  // Keep the ~1 KB reply/dump buffer out of loopTask's 8 KB stack.
+  static UdpReply reply(wifi);
+  reply.reset(wifi.peerIp(), wifi.peerPort());
+  const bool reboot = handleCommand(buf, recorder, &wifi, flashStore, reply);
   reply.flush();
   if (reboot) rebootNow();
+}
+
+void pollSaveButton() {
+  if (config::kLocalSaveButtonPin < 0) return;
+  static bool initialized = false;
+  static bool pending = false;
+  static bool stable = false;
+  static uint32_t changedMs = 0;
+  if (!initialized) {
+    pinMode(config::kLocalSaveButtonPin, INPUT_PULLUP);
+    initialized = true;
+    pending = stable = digitalRead(config::kLocalSaveButtonPin) == LOW;
+  }
+  const bool pressed = digitalRead(config::kLocalSaveButtonPin) == LOW;
+  const uint32_t now = millis();
+  if (pressed != pending) {
+    pending = pressed;
+    changedMs = now;
+    return;
+  }
+  if (now - changedMs < config::kLocalSaveButtonDebounceMs ||
+      pending == stable) {
+    return;
+  }
+  stable = pending;
+  if (!stable) return;
+
+  if (flashStore.isSaving()) {
+    flashStore.stop(recorder);
+    Serial.printf("# save stopped by button: file=%s bytes=%u\n",
+                  flashStore.currentFile().c_str(),
+                  static_cast<unsigned>(flashStore.currentBytes()));
+  } else if (!recorder.isRecording() && recorder.isReady()) {
+    if (flashStore.start(recorder, config::kLocalSaveSeconds)) {
+      Serial.printf("# save started by button: file=%s seconds=%lu\n",
+                    flashStore.currentFile().c_str(),
+                    static_cast<unsigned long>(config::kLocalSaveSeconds));
+    } else {
+      Serial.printf("# save failed: %s\n", flashStore.lastError());
+    }
+  }
 }
 
 }  // namespace
@@ -77,14 +122,33 @@ void setup() {
     Serial.println("# not ready: sensor init failed (recording disabled)");
   }
 
+  if (flashStore.begin()) {
+    Serial.printf("# flash: littlefs ready free=%u bytes\n",
+                  static_cast<unsigned>(flashStore.freeBytes()));
+  } else {
+    Serial.println("# flash: littlefs mount failed (local save disabled)");
+  }
+  if (config::kLocalSaveButtonPin >= 0) {
+    pinMode(config::kLocalSaveButtonPin, INPUT_PULLUP);
+    Serial.printf("# save button: GPIO%d (%lu s)\n",
+                  static_cast<int>(config::kLocalSaveButtonPin),
+                  static_cast<unsigned long>(config::kLocalSaveSeconds));
+  }
+
   if (!wifi.begin(config::kWifiSsid, config::kWifiPassword,
                   config::kWifiPort, config::kWifiReconnectIntervalMs)) {
     Serial.println("# wifi disabled: set WIFI_SSID/WIFI_PASSWORD at build time");
   }
+  Serial.printf("# heap: free=%u min_free=%u max_alloc=%u\n",
+                static_cast<unsigned>(ESP.getFreeHeap()),
+                static_cast<unsigned>(ESP.getMinFreeHeap()),
+                static_cast<unsigned>(ESP.getMaxAllocHeap()));
 }
 
 void loop() {
   pollSerial();
   pollWifi();
+  pollSaveButton();
+  flashStore.poll(recorder);
   delay(1);
 }

@@ -13,21 +13,27 @@ from body import (
     AxisMoment,
     Body,
     Campaign,
+    DetectConfig,
     Flight,
     FlightSegmentConfig,
     OscillationSegmentConfig,
     PendulumAxis,
     PendulumRecord,
     SensorArray,
+    box_sides_from_axis_moments,
+    box_sides_from_ratios,
     build_report,
+    detect_flights,
     equivalent_box,
     equivalent_ellipsoid,
     fit_flights,
     fit_oscillation,
     format_markdown,
+    integrate_motion,
     load_host_csv,
     pendulum_scale,
     physical_pendulum,
+    prepare_motion,
     principal,
     radii_of_gyration,
     scale_inertia,
@@ -37,6 +43,8 @@ from body import (
     simulate_flight,
     torsion_constant,
     torsion_moment,
+    track_flight_inertia,
+    trajectory_window,
     trifilar_moment,
     write_host_csv,
 )
@@ -428,6 +436,66 @@ def test_campaign_and_report():
     assert report["absolute"]["principal_moments"] is not None
 
 
+def test_two_sensor_campaign_and_axis_frame():
+    """Два датчика: форма, ЦМ, геометрия, масштаб и ось маятника в чужой СК."""
+    rng = np.random.default_rng(41)
+    mass = 0.4
+    I_true = np.diag([0.0015, 0.0032, 0.0048])
+    p_true = np.array([
+        [0.0, 0.0, 0.0],
+        [0.07, -0.03, -0.04],
+        [0.03, 0.06, -0.05],
+    ])
+    cm_true = np.array([0.04, 0.01, -0.02])
+    rho = p_true - cm_true
+    rotations = np.array([
+        np.eye(3),
+        _random_rotation(rng),
+        _random_rotation(rng),
+    ])
+
+    # Первый бросок был на трёх датчиках, второй — после отказа третьего.
+    three = simulate_flight(
+        I_true, np.array([5.0, -7.0, 4.0]), rho, duration=0.5, fs=800.0,
+        rotations=rotations, gyro_noise=0.001, acc_noise=0.01, seed=61,
+    )
+    three = Flight(three.t, three.gyro, three.acc, (0, 1, 2))
+    two = simulate_flight(
+        I_true, np.array([-4.0, 6.0, 8.0]), rho[:2], duration=0.5, fs=800.0,
+        rotations=rotations[:2], gyro_noise=0.001, acc_noise=0.01, seed=62,
+    )
+    two = Flight(two.t, two.gyro, two.acc, (0, 1))
+
+    campaign = Campaign(mass_kg=mass)
+    campaign.add_flight(three)
+    campaign.add_flight(two)
+    shape = campaign.fit_shape()
+    assert shape is not None
+    true_norm = np.linalg.eigvalsh(I_true) / np.trace(I_true)
+    assert np.max(np.abs(shape.body.principal().moments - true_norm)) < 1e-3
+    assert np.allclose(shape.body.cm, cm_true, atol=2e-3)
+    assert np.allclose(
+        shape.body.sensors.positions[1], p_true[1] - p_true[0], atol=2e-3,
+    )
+    assert shape.diagnostics["rotation_residual"] < 0.02
+
+    # Маятник измерен вторым датчиком: ось задана в S1, не в B.
+    axis_b = np.array([1.0, 2.0, 3.0]) / np.sqrt(14.0)
+    moment_true = float(axis_b @ I_true @ axis_b)
+    distance = 0.12
+    w0 = np.sqrt(
+        mass * 9.80665 * distance / (moment_true + mass * distance ** 2)
+    )
+    t = np.arange(0.0, 5.0, 1 / 400)
+    signal = np.exp(-0.05 * t) * np.cos(w0 * t)
+    axis_s1 = axis_b @ rotations[1].T
+    fit = fit_oscillation(t, np.outer(signal, axis_s1))
+    campaign.add_pendulum(PendulumRecord("p_s1", fit, mass, distance, sensor_id=1))
+    scale = campaign.fit_absolute(shape.body)
+    assert scale is not None
+    assert np.allclose(scale.body.inertia, I_true, rtol=5e-3, atol=5e-5)
+
+
 def test_host_csv_writer_roundtrip():
     flight = _synthetic_throw()
     rows = []
@@ -446,10 +514,261 @@ def test_host_csv_writer_roundtrip():
         assert np.allclose(loaded.gyro, flight.gyro, atol=1e-5)
 
 
+def _synthetic_detection_record(fs: float = 800.0):
+    """Запись покой → толчок → свободный полёт → покой для авторазбора."""
+    rng = np.random.default_rng(123)
+    mass = 0.35
+    dims = np.array([0.20, 0.12, 0.08])
+    g = 9.80665
+    I_true = np.diag([
+        mass * (dims[1] ** 2 + dims[2] ** 2) / 12,
+        mass * (dims[0] ** 2 + dims[2] ** 2) / 12,
+        mass * (dims[0] ** 2 + dims[1] ** 2) / 12,
+    ])
+    p_true = np.array([[0.0, 0.0, 0.0], [0.06, 0.02, -0.03]])
+    cm_true = np.array([0.03, -0.01, 0.02])
+    rho = p_true - cm_true
+    rotations = np.array([
+        np.eye(3),
+        Rotation.from_euler("xyz", [70.0, -25.0, 40.0], degrees=True).as_matrix(),
+    ])
+    gyro_bias = np.array([[0.002, -0.001, 0.0015], [-0.001, 0.002, 0.0005]])
+    acc_bias = np.array([[0.01, -0.02, 0.015], [-0.01, 0.015, -0.02]])
+
+    def static(seconds: float):
+        n = int(round(seconds * fs))
+        t = np.arange(n) / fs
+        gyro = np.broadcast_to(gyro_bias[:, None, :], (2, n, 3)).copy()
+        gyro += rng.normal(0.0, 0.002, gyro.shape)
+        acc = np.empty((2, n, 3))
+        for i in range(2):
+            acc[i] = (
+                np.array([0.0, 0.0, g]) @ rotations[i].T
+                + acc_bias[i] + rng.normal(0.0, 0.02, (n, 3))
+            )
+        return t, gyro, acc
+
+    def push(seconds: float):
+        n = int(round(seconds * fs))
+        t = np.arange(n) / fs
+        gyro = np.empty((2, n, 3))
+        acc = np.empty((2, n, 3))
+        for i in range(2):
+            acc[i] = (
+                np.array([0.0, 0.0, 3.0 * g]) @ rotations[i].T
+                + acc_bias[i] + rng.normal(0.0, 0.02, (n, 3))
+            )
+            gyro[i] = (
+                gyro_bias[i] + rng.normal(0.0, 0.002, (n, 3))
+            )
+        return t, gyro, acc
+
+    rest1 = static(0.40)
+    kick = push(0.12)
+    free = simulate_flight(
+        I_true, np.array([8.0, -6.0, 5.0]), rho, duration=0.60, fs=fs,
+        rotations=rotations, gyro_bias=gyro_bias, acc_bias=acc_bias,
+        gyro_noise=0.002, acc_noise=0.02, seed=7,
+    )
+    rest2 = static(0.40)
+    times, gyros, accs = [], [], []
+    offset = 0.0
+    for t, gyro, acc in [
+        rest1, kick, (free.t, free.gyro, free.acc), rest2,
+    ]:
+        times.append(t + offset)
+        gyros.append(gyro)
+        accs.append(acc)
+        offset += float(t[-1]) + 1.0 / fs
+    flight = Flight(
+        np.concatenate(times), np.concatenate(gyros, axis=1),
+        np.concatenate(accs, axis=1), (0, 1),
+    )
+    truth = {
+        "inertia": I_true,
+        "rotations": rotations,
+        "positions": p_true,
+        "cm": cm_true,
+        "gyro_bias": gyro_bias,
+        "acc_bias": acc_bias,
+        "release_s": 0.52,
+    }
+    return flight, truth
+
+
+def test_auto_detect_track_trajectory():
+    flight, truth = _synthetic_detection_record()
+    detected = detect_flights(
+        flight, DetectConfig(), rotations=truth["rotations"],
+    )
+    assert len(detected.windows) == 1
+    window = detected.windows[0]
+    assert window.included and window.quality == "ok"
+    assert 0.50 < window.start_s < 0.58
+    assert 1.06 < window.end_s < 1.14
+    assert window.shape_residual < 0.01
+    assert len(detected.rest_windows_s) >= 2
+
+    fit = detected.fit
+    assert np.max(np.abs(detected.gyro_bias - truth["gyro_bias"])) < 5e-4
+    true_norm = np.linalg.eigvalsh(truth["inertia"]) / np.trace(
+        truth["inertia"],
+    )
+    assert np.max(np.abs(fit.body.principal().moments - true_norm)) < 2e-3
+    assert np.allclose(fit.body.cm, truth["cm"], atol=1e-3)
+    assert np.allclose(
+        fit.body.sensors.positions[1], truth["positions"][1], atol=1e-3,
+    )
+
+    motion = prepare_motion(flight, fit.body, detected.gyro_bias)
+    traj = trajectory_window(
+        motion,
+        start_s=window.start_s,
+        end_s=window.end_s,
+        rest_windows_s=detected.rest_windows_s,
+    )
+    assert traj.anchor_kind == "rest"
+    assert traj.release_velocity[2] > 1.0
+    assert traj.position[:, 2].max() > 0.1
+    assert traj.position[-1, 2] < 0.0
+    assert len(traj.t) == len(traj.position) == len(traj.orientation)
+
+    track = track_flight_inertia(
+        flight.between(window.start_s, window.end_s),
+        fit.body,
+        detected.gyro_bias,
+    )
+    assert track.valid.all()
+    assert track.box_sides.shape == (len(traj.t), 3)
+    assert np.all(track.box_sides > 0.0)
+    assert np.allclose(
+        np.prod(track.box_sides, axis=1), 1.0, atol=1e-6,
+    )
+    expected_sides = box_sides_from_axis_moments(np.diag(fit.body.inertia))
+    assert np.allclose(
+        np.median(track.box_sides, axis=0), expected_sides, atol=0.03,
+    )
+    assert np.allclose(track.axes, np.eye(3))
+    assert np.allclose(track.ratios.max(axis=1), 1.0)
+    assert np.all(track.residual < 0.02)
+    ordered = box_sides_from_axis_moments(
+        np.array([0.30, 0.45, 0.25]),
+    )
+    assert np.allclose(np.prod(ordered), 1.0)
+    assert ordered[2] > ordered[0] > ordered[1]
+
+    # Окно скользящей формы настраивается и проверяется.
+    from body.identification.tracking import DEFAULT_WINDOW_S
+    assert 0.0 < DEFAULT_WINDOW_S < 0.3
+    track_small = track_flight_inertia(
+        flight.between(window.start_s, window.end_s),
+        fit.body,
+        detected.gyro_bias,
+        window_s=0.12,
+    )
+    assert track_small.valid.all()
+    assert np.allclose(
+        np.prod(track_small.box_sides, axis=1), 1.0, atol=1e-6,
+    )
+    for bad_window in (0.0, -0.1, float("inf"), float("nan")):
+        try:
+            track_flight_inertia(
+                flight.between(window.start_s, window.end_s),
+                fit.body,
+                detected.gyro_bias,
+                window_s=bad_window,
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid inertia window must fail")
+
+    # Некорректные моменты проецируются в допустимый бокс единичного объёма.
+    fallback = np.array([0.46, 0.75, 1.0])
+    for raw in (np.array([-0.1, 0.2, 1.0]), np.array([0.05, 0.05, 5.0])):
+        sides = box_sides_from_ratios(raw, fallback)
+        assert sides.shape == (3,)
+        assert np.all(np.isfinite(sides)) and np.all(sides > 0.0)
+        assert np.isclose(np.prod(sides), 1.0)
+        moments = np.sort([
+            sides[1] ** 2 + sides[2] ** 2,
+            sides[0] ** 2 + sides[2] ** 2,
+            sides[0] ** 2 + sides[1] ** 2,
+        ])
+        assert moments[0] > 0.0
+        assert moments[2] <= moments[0] + moments[1]
+    assert np.allclose(
+        box_sides_from_ratios(np.array([-0.1, 0.2, 1.0])),
+        [1.0, 1.0, 1.0],
+    )
+
+
+def test_integrate_motion():
+    t = np.linspace(0.0, 1.2, 121)
+    acc = np.array([0.4, -0.8, 1.5])
+    a = np.tile(acc, (len(t), 1))
+    p0 = np.array([0.1, -0.2, 0.3])
+    v0 = np.array([0.5, 0.0, -1.0])
+    pos, vel = integrate_motion(
+        t, a, start_position=p0, start_velocity=v0,
+    )
+    expected = (
+        p0 + v0 * t[:, None]
+        + 0.5 * acc * (t ** 2)[:, None]
+    )
+    assert np.allclose(pos, expected, atol=1e-10)
+    assert np.allclose(vel, v0 + t[:, None] * acc, atol=1e-10)
+
+    p1 = np.array([0.0, 0.4, -0.2])
+    v1 = np.array([-0.3, 0.2, 0.7])
+    pos_c, vel_c = integrate_motion(
+        t, a,
+        start_position=p0, start_velocity=v0,
+        end_position=p1, end_velocity=v1,
+    )
+    assert np.allclose(pos_c[0], p0) and np.allclose(vel_c[0], v0)
+    assert np.allclose(pos_c[-1], p1, atol=1e-9)
+    assert np.allclose(vel_c[-1], v1, atol=1e-9)
+
+    pos_back, vel_back = integrate_motion(
+        t, a, end_position=p1, end_velocity=v1,
+    )
+    t_rel = t - t[-1]
+    assert np.allclose(
+        pos_back,
+        p1 + v1 * t_rel[:, None] + 0.5 * acc * (t_rel ** 2)[:, None],
+        atol=1e-9,
+    )
+    assert np.allclose(
+        vel_back, v1 + t_rel[:, None] * acc, atol=1e-9,
+    )
+
+    pos_stop, vel_stop = integrate_motion(
+        t, a,
+        start_position=p0, start_velocity=v0,
+        end_velocity=np.zeros(3),
+    )
+    assert np.allclose(pos_stop[0], p0)
+    assert np.allclose(vel_stop[0], v0)
+    assert np.allclose(vel_stop[-1], 0.0, atol=1e-9)
+    for bad in (float("inf"), float("nan")):
+        try:
+            integrate_motion(
+                t, a, start_position=p0, start_velocity=v0,
+                end_velocity=np.array([bad, 0.0, 0.0]),
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("non-finite boundary state must fail")
+
+
 if __name__ == "__main__":
     tests = [test_tensor_algebra, test_flight_fit, test_scale_methods,
              test_csv_and_full_passport, test_segmentation,
-             test_campaign_and_report, test_host_csv_writer_roundtrip]
+             test_campaign_and_report, test_two_sensor_campaign_and_axis_frame,
+             test_host_csv_writer_roundtrip, test_auto_detect_track_trajectory,
+             test_integrate_motion]
     for test in tests:
         test()
         print("ok", test.__name__)

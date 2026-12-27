@@ -15,7 +15,10 @@
 
 // --- Адреса регистров ---
 #define BMI160_REG_CHIP_ID            0x00
+#define BMI160_REG_ERR_REG            0x02
+#define BMI160_REG_PMU_STATUS         0x03
 #define BMI160_REG_SENSORTIME         0x18   // 3 байта, 39.0625 мкс/тик
+#define BMI160_REG_STATUS             0x1B
 #define BMI160_REG_FIFO_LENGTH        0x22   // 2 байта, 11 бит
 #define BMI160_REG_FIFO_DATA          0x24
 #define BMI160_REG_ACC_CONF           0x40

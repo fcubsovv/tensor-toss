@@ -9,14 +9,15 @@
   "geometry_notes": "картон + скотч, ядро в центре, съёмные гайки",
   "sensor_frame": "A (sensor 0)",
   "sensor_mounting": {
-    "positions_m_in_A": [[0, 0, 0], [0.05, 0, 0], [0, 0.05, 0]],
-    "rotations_A_to_sensor": ["R1", "R2"]
+    "positions_m_in_A": [[0, 0, 0], [0.05, 0, 0]],
+    "rotations_A_to_sensor": ["R1"],
+    "optional_third_sensor": "add [0, 0.05, 0] / R2 only if a third IMU is mounted"
   },
   "cm_fit": {"residual_rms_m_s2": 0.0, "consistency_rms_m": 0.0},
   "calibration": {
     "gyro_bias_rad_s": [0, 0, 0],
     "accel_scale_bias": {},
-    "timestamp_offsets_s": [0, 0, 0]
+    "timestamp_offsets_s": [0, 0]
   },
   "cm_in_A_m": [0.01, 0.02, 0.005],
   "cm_fit_uncertainty_m": [0.001, 0.001, 0.001],

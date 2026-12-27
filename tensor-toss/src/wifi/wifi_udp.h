@@ -7,6 +7,7 @@
 #include "freertos/semphr.h"
 
 #include "packet_sink.h"
+#include "protocol.h"
 
 // WiFi UDP transport: listens for text commands and sends binary packets to
 // the peer that sent the last command.
@@ -47,11 +48,15 @@ private:
   volatile bool ready_ = false;
 };
 
-// Print that buffers one text reply and sends it as a single UDP datagram.
+// Print that buffers reply data and sends it in <= one-datagram chunks.
 class UdpReply : public Print {
 public:
-  UdpReply(WifiUdp& wifi, IPAddress ip, uint16_t port)
-      : wifi_(wifi), ip_(ip), port_(port) {}
+  explicit UdpReply(WifiUdp& wifi) : wifi_(wifi) {}
+  void reset(IPAddress ip, uint16_t port) {
+    ip_ = ip;
+    port_ = port;
+    len_ = 0;
+  }
 
   size_t write(uint8_t c) override;
   size_t write(const uint8_t* data, size_t len) override;
@@ -61,6 +66,7 @@ private:
   WifiUdp& wifi_;
   IPAddress ip_;
   uint16_t port_;
-  char buf_[512];
+  // Fits a full binary FILE_DUMP packet (header + offset + chunk + CRC).
+  char buf_[sizeof(PacketHeader) + 4 + PKT_DUMP_MAX_CHUNK + PKT_CRC_SIZE];
   size_t len_ = 0;
 };
