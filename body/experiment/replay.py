@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Sequence
 
@@ -21,6 +22,9 @@ from ..identification.tracking import InertiaTrack, track_inertia_shape
 TIMELINE_FPS = 40.0
 MAX_TIMELINE_FRAMES = 1200
 TIMELINE_TRACK_RATE_HZ = 100.0
+ANALYTIC_FPS = 100.0
+MAX_ANALYTIC_FRAMES = 600
+_ANALYTIC_MAX_STEP_S = 1.0 / 240.0
 
 
 @dataclass(frozen=True)
@@ -59,6 +63,22 @@ class ReplayOrientation:
     t: np.ndarray
     q: np.ndarray
     omega: np.ndarray
+
+
+@dataclass(frozen=True)
+class AnalyticThrow:
+    """Аналитическая модель свободного полёта броска.
+
+    `q` — кватернион (w, x, y, z) из осей тела B в мировые оси, `omega` —
+    угловая скорость в осях B, `position`/`velocity` — ЦМ в мировых осях.
+    Время `t` относительное, от старта броска.
+    """
+
+    t: np.ndarray
+    q: np.ndarray
+    omega: np.ndarray
+    position: np.ndarray
+    velocity: np.ndarray
 
 
 def _hemisphere(quat: np.ndarray) -> np.ndarray:
@@ -120,6 +140,138 @@ def _frame_indices(n: int, limit: int | None) -> np.ndarray:
     if limit is None or n <= limit:
         return np.arange(n)
     return np.unique(np.linspace(0, n - 1, limit).round().astype(int))
+
+
+def _quat_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Произведение кватернионов (w, x, y, z)."""
+    aw, ax, ay, az = (float(x) for x in a)
+    bw, bx, by, bz = (float(x) for x in b)
+    return np.array([
+        aw * bw - ax * bx - ay * by - az * bz,
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+    ], float)
+
+
+def _normalize_quat(q: np.ndarray) -> np.ndarray:
+    norm = float(np.linalg.norm(q))
+    if not math.isfinite(norm) or norm < 1e-12:
+        raise ValueError("quaternion must be finite and non-zero")
+    return q / norm
+
+
+def analytic_throw(
+    duration_s: float,
+    *,
+    q0,
+    omega0,
+    velocity0,
+    inertia,
+    position0=None,
+    fps: float = ANALYTIC_FPS,
+    max_frames: int = MAX_ANALYTIC_FRAMES,
+    gravity: float = STANDARD_GRAVITY,
+) -> AnalyticThrow:
+    """Предсказать свободный полёт по начальному состоянию и тензору I.
+
+    Поступательное движение ЦМ — точная парабола под действием силы тяжести
+    ``(0, 0, -gravity)``. Вращение — свободное движение твёрдого тела по
+    уравнениям Эйлера ``I ω' = (I ω) × ω`` в осях B; интегрирование RK4 с
+    шагом не больше 1/240 с и точным обновлением кватерниона по средней ω.
+    Масштаб тензора не влияет на вращение, существенны его пропорции.
+    """
+    duration = float(duration_s)
+    if not math.isfinite(duration) or duration <= 0.0:
+        raise ValueError("duration must be positive and finite")
+    rate = float(fps)
+    if not math.isfinite(rate) or rate <= 0.0:
+        raise ValueError("fps must be positive and finite")
+    limit = int(max_frames)
+    if limit < 2:
+        raise ValueError("max_frames must be at least 2")
+
+    q = np.asarray(q0, float)
+    if q.shape != (4,) or not np.all(np.isfinite(q)):
+        raise ValueError("q0 must be a finite quaternion (w, x, y, z)")
+    q = _normalize_quat(q)
+    omega = np.asarray(omega0, float)
+    velocity = np.asarray(velocity0, float)
+    position = (
+        np.zeros(3, float) if position0 is None
+        else np.asarray(position0, float)
+    )
+    if omega.shape != (3,) or not np.all(np.isfinite(omega)):
+        raise ValueError("omega0 must be a finite 3-vector")
+    if velocity.shape != (3,) or not np.all(np.isfinite(velocity)):
+        raise ValueError("velocity0 must be a finite 3-vector")
+    if position.shape != (3,) or not np.all(np.isfinite(position)):
+        raise ValueError("position0 must be a finite 3-vector")
+    g = float(gravity)
+    if not math.isfinite(g):
+        raise ValueError("gravity must be finite")
+    tensor = np.asarray(inertia, float)
+    if tensor.shape != (3, 3) or not np.all(np.isfinite(tensor)):
+        raise ValueError("inertia must be a finite 3x3 matrix")
+    tensor = 0.5 * (tensor + tensor.T)
+    eigenvalues = np.linalg.eigvalsh(tensor)
+    if np.any(eigenvalues <= 0.0):
+        raise ValueError("inertia must be positive definite")
+    # Уравнения Эйлера инвариантны к общему масштабу I; нормировка
+    # улучшает обусловленность без изменения угловой скорости.
+    tensor = tensor / max(float(np.trace(tensor)) / 3.0, 1e-30)
+    tensor_inv = np.linalg.inv(tensor)
+
+    def q_dot(quat: np.ndarray, w: np.ndarray) -> np.ndarray:
+        return 0.5 * _quat_mul(quat, np.r_[0.0, w])
+
+    def omega_dot(w: np.ndarray) -> np.ndarray:
+        return tensor_inv @ np.cross(tensor @ w, w)
+
+    count = max(2, min(limit, int(math.ceil(duration * rate)) + 1))
+    t = np.linspace(0.0, duration, count)
+    q_out = np.empty((count, 4), float)
+    omega_out = np.empty((count, 3), float)
+    q_out[0] = q
+    omega_out[0] = omega
+    current = omega.copy()
+    for k in range(1, count):
+        interval = float(t[k] - t[k - 1])
+        steps = max(1, int(math.ceil(interval / _ANALYTIC_MAX_STEP_S)))
+        h = interval / steps
+        for _ in range(steps):
+            dq1, dw1 = q_dot(q, current), omega_dot(current)
+            q2 = q + 0.5 * h * dq1
+            w2 = current + 0.5 * h * dw1
+            dq2, dw2 = q_dot(q2, w2), omega_dot(w2)
+            q3 = q + 0.5 * h * dq2
+            w3 = current + 0.5 * h * dw2
+            dq3, dw3 = q_dot(q3, w3), omega_dot(w3)
+            q4 = q + h * dq3
+            w4 = current + h * dw3
+            dq4, dw4 = q_dot(q4, w4), omega_dot(w4)
+            q = _normalize_quat(
+                q + (h / 6.0) * (dq1 + 2.0 * dq2 + 2.0 * dq3 + dq4),
+            )
+            current = current + (h / 6.0) * (
+                dw1 + 2.0 * dw2 + 2.0 * dw3 + dw4
+            )
+        q_out[k] = q
+        omega_out[k] = current
+
+    acceleration = np.array([0.0, 0.0, -g], float)
+    tau = t[:, None]
+    position_out = (
+        position + velocity * tau + 0.5 * acceleration * (t ** 2)[:, None]
+    )
+    velocity_out = velocity + acceleration * tau
+    return AnalyticThrow(
+        t=t,
+        q=q_out,
+        omega=omega_out,
+        position=position_out,
+        velocity=velocity_out,
+    )
 
 
 def window_orientation(

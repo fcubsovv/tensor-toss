@@ -2,9 +2,11 @@
 
 from .campaign import Campaign, PendulumRecord
 from .replay import (
+    AnalyticThrow,
     ReplayFrames,
     ReplayOrientation,
     ReplayTimeline,
+    analytic_throw,
     replay_frames,
     replay_timeline,
     window_orientation,
@@ -27,6 +29,7 @@ from .windows import (
 )
 
 __all__ = [
+    "AnalyticThrow",
     "Campaign",
     "DetectConfig",
     "DetectedFlights",
@@ -39,6 +42,7 @@ __all__ = [
     "ReplayTimeline",
     "Segment",
     "SegmentSearch",
+    "analytic_throw",
     "build_report",
     "detect_flights",
     "format_markdown",

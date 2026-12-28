@@ -9,7 +9,9 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from body.core.constants import STANDARD_GRAVITY
 from body import (
+    AnalyticThrow,
     AxisMoment,
     Body,
     Campaign,
@@ -20,6 +22,7 @@ from body import (
     PendulumAxis,
     PendulumRecord,
     SensorArray,
+    analytic_throw,
     box_sides_from_axis_moments,
     box_sides_from_ratios,
     build_report,
@@ -763,6 +766,101 @@ def test_auto_detect_track_trajectory():
     )
 
 
+def test_analytic_throw():
+    I = np.diag([0.2, 0.45, 0.7])
+    q0 = np.array([0.9, -0.2, 0.3, 0.1])
+    q0 = q0 / np.linalg.norm(q0)
+    w0 = np.array([7.0, -5.0, 9.0])
+    v0 = np.array([0.6, -0.4, 3.2])
+    p0 = np.array([0.1, 0.2, 0.3])
+    out = analytic_throw(
+        0.8, q0=q0, omega0=w0, velocity0=v0, inertia=I,
+        position0=p0, fps=80,
+    )
+    assert isinstance(out, AnalyticThrow)
+    assert len(out.t) == 65
+    assert out.t[0] == 0.0 and abs(out.t[-1] - 0.8) < 1e-12
+    assert np.allclose(out.q[0], q0)
+    assert np.allclose(out.omega[0], w0)
+    assert np.allclose(np.linalg.norm(out.q, axis=1), 1.0, atol=1e-12)
+    assert np.all(np.isfinite(out.position))
+    assert np.all(np.isfinite(out.velocity))
+
+    t = out.t
+    expected_p = (
+        p0 + v0 * t[:, None]
+        + 0.5 * np.array([0.0, 0.0, -STANDARD_GRAVITY]) * (t ** 2)[:, None]
+    )
+    expected_v = v0 + np.array([0.0, 0.0, -STANDARD_GRAVITY]) * t[:, None]
+    assert np.allclose(out.position, expected_p, atol=1e-12)
+    assert np.allclose(out.velocity, expected_v, atol=1e-12)
+
+    # Свободное вращение сохраняет энергию и мировой момент импульса.
+    L0 = None
+    E0 = None
+    for q, w in zip(out.q, out.omega):
+        R = Rotation.from_quat([q[1], q[2], q[3], q[0]]).as_matrix()
+        L = R @ I @ w
+        energy = 0.5 * float(w @ I @ w)
+        if L0 is None:
+            L0, E0 = L, energy
+        assert np.linalg.norm(L - L0) < 1e-5
+        assert abs(energy - E0) < 1e-7 * max(1.0, abs(E0))
+
+    # Изотропное тело: omega постоянна, поворот на |w| t.
+    iso = analytic_throw(
+        0.5, q0=[1.0, 0.0, 0.0, 0.0], omega0=[0.0, 0.0, 4.0],
+        velocity0=[1.0, 2.0, 3.0], inertia=np.eye(3),
+        position0=[0.0, 0.0, 1.0], fps=20,
+    )
+    assert np.allclose(iso.omega, [0.0, 0.0, 4.0])
+    assert np.allclose(iso.q[-1], [np.cos(1.0), 0.0, 0.0, np.sin(1.0)])
+    assert np.allclose(iso.position[0], [0.0, 0.0, 1.0])
+
+    # Масштаб I не влияет на вращение; ограничение числа кадров сохраняет
+    # конечные моменты и точность интегрирования.
+    scaled = analytic_throw(
+        0.8, q0=q0, omega0=w0, velocity0=v0, inertia=10.0 * I,
+        position0=p0, fps=80,
+    )
+    assert np.allclose(scaled.omega, out.omega, atol=1e-10)
+    assert np.allclose(scaled.q, out.q, atol=1e-10)
+    capped = analytic_throw(
+        0.8, q0=q0, omega0=w0, velocity0=v0, inertia=I,
+        position0=p0, max_frames=2,
+    )
+    assert len(capped.t) == 2
+    assert capped.t[0] == 0.0 and abs(capped.t[-1] - 0.8) < 1e-12
+    assert np.allclose(capped.omega[-1], out.omega[-1], atol=1e-5)
+    assert abs(np.dot(capped.q[-1], out.q[-1])) > 1.0 - 1e-8
+
+    bad_calls = [
+        dict(duration_s=0.0, q0=q0, omega0=w0, velocity0=v0, inertia=I),
+        dict(duration_s=-1.0, q0=q0, omega0=w0, velocity0=v0, inertia=I),
+        dict(duration_s=float("nan"), q0=q0, omega0=w0, velocity0=v0,
+             inertia=I),
+        dict(duration_s=0.5, q0=q0, omega0=w0, velocity0=v0, inertia=I,
+             fps=0.0),
+        dict(duration_s=0.5, q0=q0, omega0=w0, velocity0=v0, inertia=I,
+             max_frames=1),
+        dict(duration_s=0.5, q0=[0.0, 0.0, 0.0, 0.0], omega0=w0,
+             velocity0=v0, inertia=I),
+        dict(duration_s=0.5, q0=q0, omega0=[1.0, 2.0], velocity0=v0,
+             inertia=I),
+        dict(duration_s=0.5, q0=q0, omega0=w0, velocity0=v0,
+             inertia=np.diag([1.0, 0.0, 1.0])),
+        dict(duration_s=0.5, q0=q0, omega0=w0, velocity0=v0,
+             inertia=np.eye(3), gravity=float("inf")),
+    ]
+    for kwargs in bad_calls:
+        try:
+            analytic_throw(**kwargs)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"invalid analytic input must fail: {kwargs}")
+
+
 def test_integrate_motion():
     t = np.linspace(0.0, 1.2, 121)
     acc = np.array([0.4, -0.8, 1.5])
@@ -828,7 +926,7 @@ if __name__ == "__main__":
              test_csv_and_full_passport, test_segmentation,
              test_campaign_and_report, test_two_sensor_campaign_and_axis_frame,
              test_host_csv_writer_roundtrip, test_auto_detect_track_trajectory,
-             test_integrate_motion]
+             test_analytic_throw, test_integrate_motion]
     for test in tests:
         test()
         print("ok", test.__name__)

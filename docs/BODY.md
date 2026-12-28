@@ -88,6 +88,7 @@ from body import (
     track_flight_inertia, box_sides_from_ratios, box_sides_from_axis_moments,
     replay_frames, replay_timeline, window_orientation,
     ReplayFrames, ReplayTimeline,
+    analytic_throw, AnalyticThrow,
     load_host_csv, write_host_csv,
     orientations, shape_residual, shape_system,
     simulate_flight,
@@ -103,6 +104,7 @@ from body import (
 | Сегментация | `search_flight`, `search_oscillation`, конфиги | окна опытов |
 | Авто-реплей | `detect_flights`, `DetectConfig`, `prepare_motion`, `trajectory_window`, `integrate_motion`, `track_flight_inertia`, `box_sides_from_ratios`, `box_sides_from_axis_moments`, `inertia_ellipsoid_semiaxes`, `apply_acc_calibration` | окна полёта, опоры, траектория ЦМ, приближённое движение вне окон, скользящая форма, эллипсоид инерции и пропорциональный бокс |
 | Кадры реплея | `replay_frames`, `replay_timeline`, `window_orientation`, `ReplayFrames`, `ReplayTimeline` | выборка и интерполяция кадров окна, полная дорожка записи с приближёнными промежутками |
+| Аналитика броска | `analytic_throw`, `AnalyticThrow` | прогноз свободного полёта по начальным $q,\omega,v$ и тензору $I$: точная парабола ЦМ и свободное вращение по уравнениям Эйлера (RK4) |
 | Кампания | `Campaign`, `PendulumRecord` | накопление и пересчёт |
 | Отчёт | `build_report`, `format_markdown`, `jsonable` | `summary.json/.md` |
 | CSV | `load_host_csv`, `write_host_csv`, `flight_from_channels` | обмен с host |
@@ -357,6 +359,7 @@ stateDiagram-v2
 | `trajectory_window` | выбирает последнюю опору перед окном: строгий покой или квазипокой ($\lvert a_{ext}\rvert\approx g$, малое $\lvert\omega\rvert$); привязывает ориентацию к $+z$ по $a_{ext}$ в опоре и интегрирует $R a_{ext}-g e_z$ методом трапеций от $v=0$; при отсутствии опоры `anchor_kind="none"` и траектория условна |
 | `integrate_motion` | интегрирует мировое ускорение ЦМ методом трапеций; заданные начальные/конечные позиция и скорость выполняются гладкой полиномиальной поправкой (при только конечной опоре — интегрирование назад). Используется для приближённого движения вне окон броска: gyro-ориентация + акселерометр + удержание на найденном покое. |
 | `experiment/replay.py` · `replay_frames` / `replay_timeline` / `window_orientation` | готовит кадры одного окна и полную временную дорожку записи: внутри окон — точные траектория и скользящая форма, вне окон — приближённое движение с привязкой к границам соседних окон и удержанием на покое; `window_orientation` интегрирует ручное окно по $\omega_B$. Бокс идёт по осям B, поэтому `box_q == q`. |
+| `experiment/replay.py` · `analytic_throw` | прогноз свободного полёта по старту броска: ЦМ движется по точной параболе $r_0+v_0t-\frac{g t^2}{2}e_z$, ориентация и $\omega_B$ интегрируются по уравнениям Эйлера $I\dot\omega=(I\omega)\times\omega$ (RK4, шаг $\le 1/240$ с) с тензором $I$ из паспорта или формы фита; масштаб $I$ на вращение не влияет |
 | `apply_acc_calibration` | покомпонентно применяет к `acc` паспортные `(a-b)/s` в осях датчиков |
 
 Скользящая форма в коротком окне обычно возбуждает не все три оси, поэтому

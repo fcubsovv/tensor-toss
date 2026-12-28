@@ -18,6 +18,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from body import Flight, load_host_csv, simulate_flight, write_host_csv
+from body.core.constants import STANDARD_GRAVITY
 from tensor_toss import live
 from tensor_toss.device import protocol
 from tensor_toss.device.bmi160 import FifoParser
@@ -41,6 +42,7 @@ from tensor_toss.ui.passport_view import passport_summary_lines
 from tensor_toss.ui.pendulum_view import PendulumData, pendulum_summary_lines
 from tensor_toss.ui.playback import (
     PlaybackData,
+    analytic_offset,
     ellipsoid_semi_axes,
     trajectory_window_indices,
 )
@@ -998,6 +1000,8 @@ def test_window_report_export():
             assert np.allclose(np.linalg.norm(q, axis=1), 1.0, atol=1e-5)
         playback = PlaybackData(report)
         assert not playback.auto
+        assert not playback.has_analytic
+        assert playback.analytic_frame_at(0.2) is None
         assert playback.window_at(0.2) == 0
         assert playback.window_at(2.0) == -1
         frame = playback.frame_at(0.2, 0)
@@ -1252,6 +1256,39 @@ def test_replay_report_export():
             frame.q.w, frame.q.x, frame.q.y, frame.q.z, frame.omega.x,
         )).all()
 
+        # Аналитическая модель: старт со сдвигом, парабола ЦМ и свободное
+        # вращение по тензору из отчёта (без паспорта — форма фита).
+        assert playback.has_analytic
+        assert playback.analytic_inertia_source.startswith("форма из фита")
+        assert len(playback.analytic_tracks) == len(report2["windows"])
+        for wi, window in enumerate(report2["windows"]):
+            track = playback.analytic_tracks[wi]
+            assert track is not None
+            assert track.t[0] == 0.0
+            assert abs(track.t[-1] - window["duration_s"]) < 1e-6
+            offset = playback.analytic_offsets[wi]
+            assert offset.shape == (3,) and np.linalg.norm(offset) > 0.0
+            assert abs(offset[2]) < 1e-12
+            start = playback.timeline.at(float(window["start_s"]))
+            assert track.t.size <= 600
+            assert np.linalg.norm(track.q[0]) > 0.999
+            expected_p0 = np.asarray(start.position) + offset
+            assert np.allclose(track.position[0], expected_p0, atol=1e-9)
+            v0 = np.asarray(window["release_velocity_m_s"], float)
+            t_rel = track.t
+            parabola = (
+                expected_p0 + v0 * t_rel[:, None]
+                + 0.5 * np.array([0.0, 0.0, -STANDARD_GRAVITY])
+                * (t_rel ** 2)[:, None]
+            )
+            assert np.allclose(track.position, parabola, atol=1e-9)
+            analytic = playback.analytic_frame_at(
+                float(window["start_s"]) + 0.25 * window["duration_s"],
+            )
+            assert analytic is not None
+            assert np.linalg.norm(np.asarray(analytic.q)) > 0.999
+        assert playback.analytic_frame_at(first_start - 0.5) is None
+
         # Паспорт подставляет acc-калибровку, геометрию и масштаб бокса.
         passport = root / "passport.json"
         passport.write_text(json.dumps({
@@ -1265,6 +1302,7 @@ def test_replay_report_export():
                 "positions_m_in_A": p_true.tolist(),
             },
             "equivalent_box_m": {"a": 0.20, "b": 0.12, "c": 0.08},
+            "absolute_inertia_kg_m2": I_true.tolist(),
             "calibration": {
                 "accel_scale_bias": {
                     "applied": True,
@@ -1292,6 +1330,9 @@ def test_replay_report_export():
             np.cbrt(0.20 * 0.12 * 0.08),
         )
         assert len(payload3["replay"]["windows"]) == 2
+        playback3 = PlaybackData(report3)
+        assert playback3.analytic_inertia_source == "паспорт"
+        assert np.allclose(playback3.analytic_inertia, I_true)
 
         cli_out = root / "cli"
         stdout = io.StringIO()
@@ -1393,6 +1434,17 @@ def test_playback_camera_and_trajectory_window():
     assert trajectory_window_indices(windows, 4.5) == [(2, "prev")]
     assert trajectory_window_indices([], 0.0) == []
 
+    positions = np.array([
+        [0.0, 0.0, 0.0], [0.0, 0.0, 0.3], [0.0, 0.0, 0.6],
+    ])
+    offset = analytic_offset([1.0, 0.0, 3.0], positions, box_scale_m=0.12)
+    assert offset.shape == (3,) and abs(offset[2]) < 1e-12
+    assert abs(float(np.dot(offset[:2], [1.0, 0.0]))) < 1e-12
+    assert 0.15 <= float(np.linalg.norm(offset)) <= 0.45
+    assert offset[1] < 0.0
+    offset0 = analytic_offset([0.0, 0.0, 3.0], positions, box_scale_m=0.12)
+    assert abs(offset0[2]) < 1e-12 and np.linalg.norm(offset0) > 0.0
+
 
 def test_demo_artifacts_and_views():
     semi = ellipsoid_semi_axes([0.25, 1.0, 0.5], radius=0.08)
@@ -1437,6 +1489,16 @@ def test_demo_artifacts_and_views():
             frame = playback.frame_at(first, 0)
             assert np.all(np.isfinite(frame.ratios))
             assert np.all(np.asarray(frame.ratios) > 0.0)
+            assert playback.has_analytic
+            assert playback.analytic_inertia_source == "паспорт"
+            assert len(playback.analytic_tracks) == len(playback.windows)
+            assert all(track is not None for track in playback.analytic_tracks)
+            ghost = playback.analytic_frame_at(
+                first + 0.5 * report["windows"][0]["duration_s"],
+            )
+            assert ghost is not None
+            assert abs(np.linalg.norm(np.asarray(ghost.q)) - 1.0) < 1e-3
+            assert abs(ghost.position.z - frame.position.z) < 2.0
         elif item["kind"] == "pendulum":
             data = PendulumData(report)
             assert len(data.t) > 100

@@ -22,9 +22,11 @@ from .core.tensor import (
 )
 from .experiment.campaign import Campaign, PendulumRecord
 from .experiment.replay import (
+    AnalyticThrow,
     ReplayFrames,
     ReplayOrientation,
     ReplayTimeline,
+    analytic_throw,
     replay_frames,
     replay_timeline,
     window_orientation,
@@ -83,6 +85,7 @@ from .scaling.pendulum import PendulumAxis, pendulum_scale
 from .simulation.flight import simulate_flight
 
 __all__ = [
+    "AnalyticThrow",
     "AxisMoment",
     "Body",
     "Campaign",
@@ -109,6 +112,7 @@ __all__ = [
     "SensorArray",
     "ShapeScan",
     "Trajectory",
+    "analytic_throw",
     "apply_acc_calibration",
     "axis_from_gyro",
     "body_kinematics",

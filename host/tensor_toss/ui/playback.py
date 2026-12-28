@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 import numpy as np
 
-from body import inertia_ellipsoid_semiaxes
+from body import analytic_throw, inertia_ellipsoid_semiaxes
 
 from ..model.math3d import Quat, Vec3
 from .passport_view import passport_summary_lines
@@ -54,6 +54,8 @@ _OMEGA_SCALE = 0.007
 _MOMENTUM_LEN = 0.100
 _DEFAULT_BOX_SCALE_M = 0.12
 _FRAME_INTERVAL_S = 1.0 / 60.0
+_ANALYTIC_COLOR = "#c7a6ff"
+_ANALYTIC_ALPHA = 0.5
 
 
 def _rgb(color: str) -> tuple[int, int, int]:
@@ -62,6 +64,14 @@ def _rgb(color: str) -> tuple[int, int, int]:
 
 def _hex(rgb) -> str:
     return "#%02x%02x%02x" % tuple(max(0, min(255, int(c))) for c in rgb)
+
+
+def _fade(color: str, alpha: float, background: str = _BG) -> str:
+    """Смешать цвет с фоном — имитация полупрозрачности на Canvas Tk."""
+    a = _clamp(float(alpha), 0.0, 1.0)
+    fg = _rgb(color)
+    bg = _rgb(background)
+    return _hex(tuple(bg[i] + a * (fg[i] - bg[i]) for i in range(3)))
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -146,6 +156,37 @@ def trajectory_window_indices(
     if next_ is not None:
         result.append((next_, "next"))
     return result
+
+
+def analytic_offset(
+    velocity,
+    positions,
+    box_scale_m: float = _DEFAULT_BOX_SCALE_M,
+) -> np.ndarray:
+    """Небольшое боковое смещение старта аналитики относительно опыта.
+
+    Направление горизонтально и перпендикулярно начальной горизонтальной
+    скорости броска, поэтому парабола-призрак не накладывается на
+    экспериментальную траекторию. Величина растёт с размахом броска.
+    """
+    v = np.asarray(velocity, float).reshape(3)
+    pos = np.asarray(positions, float)
+    extent = 0.0
+    if pos.ndim == 2 and pos.shape[1] == 3 and len(pos):
+        extent = float(np.max(np.linalg.norm(pos - pos[0], axis=1)))
+    horizontal = float(math.hypot(v[0], v[1]))
+    if horizontal > 1e-6:
+        lateral = np.array([-v[1] / horizontal, v[0] / horizontal, 0.0])
+    else:
+        lateral = np.array([0.0, 1.0, 0.0])
+    if lateral[0] > 1e-12 or (
+        abs(lateral[0]) <= 1e-12 and lateral[1] > 0.0
+    ):
+        lateral = -lateral
+    low = max(0.15, 1.2 * float(box_scale_m))
+    high = max(0.45, low)
+    length = min(high, max(low, 0.30 * extent))
+    return lateral * length
 
 
 class Frame(NamedTuple):
@@ -270,6 +311,17 @@ class PlaybackData:
         self.timeline_window_index: np.ndarray | None = None
         self.window_paths: list[tuple[np.ndarray, np.ndarray]] = []
         self.frames: list[_Track] = []
+        self.analytic_tracks: list[_Track | None] = [
+            None for _ in range(len(self.windows))
+        ]
+        self.analytic_offsets: list[np.ndarray] = [
+            np.zeros(3, float) for _ in range(len(self.windows))
+        ]
+        self.analytic_inertia: np.ndarray | None = None
+        self.analytic_principal_axes: np.ndarray | None = None
+        self.analytic_principal_moments: np.ndarray | None = None
+        self.analytic_inertia_source: str | None = None
+        self.has_analytic = False
         if self.auto:
             timeline = replay.get("timeline")
             if not isinstance(timeline, dict):
@@ -285,11 +337,116 @@ class PlaybackData:
                 self.window_paths.append((
                     self.timeline.t[mask], self.timeline.position[mask],
                 ))
+            self._build_analytic(report)
         else:
             raw_frames = replay.get("windows")
             if not isinstance(raw_frames, list) or len(raw_frames) != len(self.windows):
                 raise ValueError("replay.windows must match report.windows")
             self.frames = [_Track(item) for item in raw_frames]
+
+    def _analytic_inertia(
+        self,
+        report: dict,
+    ) -> tuple[np.ndarray, str] | None:
+        """Тензор I для аналитики: паспорт (кг·м²) или форма фита."""
+        passport = report.get("passport")
+        if isinstance(passport, dict):
+            raw = passport.get("absolute_inertia_kg_m2")
+            try:
+                matrix = np.asarray(raw, float)
+                if matrix.shape == (3, 3) and np.all(np.isfinite(matrix)):
+                    matrix = 0.5 * (matrix + matrix.T)
+                    if np.all(np.linalg.eigvalsh(matrix) > 0.0):
+                        return matrix, "паспорт"
+            except (TypeError, ValueError):
+                pass
+        matrix = np.asarray(self.body.inertia, float)
+        if matrix.shape != (3, 3) or not np.all(np.isfinite(matrix)):
+            return None
+        matrix = 0.5 * (matrix + matrix.T)
+        if not np.all(np.linalg.eigvalsh(matrix) > 0.0):
+            return None
+        if isinstance(passport, dict):
+            return matrix, "форма из фита (в паспорте нет absolute_inertia_kg_m2)"
+        return matrix, "форма из фита (без паспорта)"
+
+    def _build_analytic(self, report: dict) -> None:
+        inertia = self._analytic_inertia(report)
+        if inertia is None or self.timeline is None:
+            return
+        matrix, source = inertia
+        self.analytic_inertia = matrix
+        self.analytic_inertia_source = source
+        moments, axes = np.linalg.eigh(matrix)
+        self.analytic_principal_moments = moments
+        self.analytic_principal_axes = axes
+        for wi, window in enumerate(self.windows):
+            raw_v = window.get("release_velocity_m_s")
+            if raw_v is None:
+                self.analytic_tracks[wi] = None
+                continue
+            try:
+                v0 = np.asarray(raw_v, float).reshape(3)
+            except (TypeError, ValueError):
+                self.analytic_tracks[wi] = None
+                continue
+            if not np.all(np.isfinite(v0)):
+                self.analytic_tracks[wi] = None
+                continue
+            duration = self.window_duration(wi)
+            start = float(window["start_s"])
+            path = (
+                self.window_paths[wi][1]
+                if wi < len(self.window_paths) else None
+            )
+            if (
+                wi < len(self.window_paths)
+                and len(self.window_paths[wi][0])
+            ):
+                start = float(self.window_paths[wi][0][0])
+            start_frame = self.timeline.at(start)
+            offset = analytic_offset(v0, path, self.box_scale_m)
+            try:
+                prediction = analytic_throw(
+                    duration,
+                    q0=np.asarray(start_frame.q, float),
+                    omega0=np.asarray(start_frame.omega, float),
+                    velocity0=v0,
+                    inertia=matrix,
+                    position0=(
+                        np.asarray(start_frame.position, float) + offset
+                    ),
+                )
+            except ValueError:
+                self.analytic_tracks[wi] = None
+                continue
+            self.analytic_offsets[wi] = offset
+            self.analytic_tracks[wi] = _Track({
+                "t": prediction.t,
+                "q": prediction.q,
+                "omega": prediction.omega,
+                "position": prediction.position,
+            })
+        self.has_analytic = any(
+            track is not None for track in self.analytic_tracks
+        )
+
+    def analytic_frame_at(self, t_abs: float) -> Frame | None:
+        """Кадр аналитической модели в момент t (уже со смещением старта)."""
+        if not self.auto:
+            return None
+        wi = self.window_at(t_abs)
+        if wi < 0 or wi >= len(self.analytic_tracks):
+            return None
+        track = self.analytic_tracks[wi]
+        if track is None:
+            return None
+        start = float(self.windows[wi]["start_s"])
+        end = float(self.windows[wi]["end_s"])
+        if t_abs < start - 1e-9 or t_abs > end + 1e-9:
+            return None
+        rel = _clamp(float(t_abs) - start, 0.0, float(track.t[-1]))
+        return track.at(rel)
 
     def window_at(self, t_abs: float) -> int:
         for wi, window in enumerate(self.windows):
@@ -362,7 +519,7 @@ class PlaybackViewer(tk.Frame):
         self.show = {
             "path": True, "box": True, "sensors": True, "vectors": True,
             "world": True, "labels": True, "ellipsoid": True,
-            "principal": True, "sensor_axes": True,
+            "principal": True, "sensor_axes": True, "analytic": False,
         }
         if self.auto:
             # В автореплее по умолчанию показываем скользящий эллипсоид I(t),
@@ -474,28 +631,37 @@ class PlaybackViewer(tk.Frame):
         tk.Button(controls, text="Сброс вида",
                   command=self.canvas.reset_view, **button_kw).pack(side=tk.LEFT)
 
-        toggles = tk.Frame(stage, bg=_BG, padx=10, pady=4)
+        toggles = tk.Frame(stage, bg=_BG, padx=10, pady=2)
         toggles.pack(side=tk.TOP, fill=tk.X)
-        items = (
-            (
-                ("path", "Траектория"), ("ellipsoid", "Эллипсоид I(t)"),
+        if self.auto:
+            items = [("path", "Траектория")]
+            if self.data.has_analytic:
+                items.append(("analytic", "Аналитика"))
+            items += [
+                ("ellipsoid", "Эллипсоид I(t)"),
                 ("box", "Бокс I(t)"), ("sensors", "Датчики"),
                 ("vectors", "Векторы ω/L"), ("world", "Сетка и оси"),
                 ("labels", "Подписи"),
-            )
-            if self.auto else (
+            ]
+        else:
+            items = [
                 ("ellipsoid", "Эллипсоид"), ("principal", "Главные оси"),
                 ("sensors", "Датчики"), ("sensor_axes", "Оси датчиков"),
                 ("vectors", "Векторы ω/L"), ("world", "Сетка и оси"),
                 ("labels", "Подписи"),
-            )
-        )
+            ]
+        toggle_rows = [
+            tk.Frame(toggles, bg=_BG) for _ in range(2)
+        ]
+        for row in toggle_rows:
+            row.pack(side=tk.TOP, anchor="w")
         self.toggle_vars: dict[str, tk.BooleanVar] = {}
-        for key, label in items:
+        for index, (key, label) in enumerate(items):
             var = tk.BooleanVar(value=bool(self.show.get(key, True)))
             self.toggle_vars[key] = var
+            row = toggle_rows[0 if index < 4 else 1]
             tk.Checkbutton(
-                toggles, text=label, variable=var,
+                row, text=label, variable=var,
                 command=lambda k=key, v=var: self._on_toggle(k, v),
                 bg=_BG, fg=_MUTED, selectcolor=_BG,
                 activebackground=_BG, activeforeground=_FG,
@@ -566,6 +732,9 @@ class PlaybackViewer(tk.Frame):
         if self.auto:
             top.bind("<KeyPress-f>", lambda _e: (self._toggle_follow(), "break")[1])
             top.bind("<KeyPress-F>", lambda _e: (self._toggle_follow(), "break")[1])
+            if self.data.has_analytic:
+                top.bind("<KeyPress-a>", lambda _e: (self._toggle_analytic(), "break")[1])
+                top.bind("<KeyPress-A>", lambda _e: (self._toggle_analytic(), "break")[1])
 
     # ---- данные и текст ----------------------------------------------------
     def _range(self) -> tuple[float, float]:
@@ -582,6 +751,11 @@ class PlaybackViewer(tk.Frame):
         if self.auto:
             positions = [self.data.timeline.position] if self.data.timeline else []
             positions.extend(path for _, path in self.data.window_paths if len(path))
+            positions.extend(
+                track.position
+                for track in self.data.analytic_tracks
+                if track is not None and len(track.position)
+            )
             all_pos = np.vstack(positions) if positions else np.zeros((1, 3))
             mn, mx = all_pos.min(axis=0), all_pos.max(axis=0)
             center = Vec3(*((mn + mx) * 0.5))
@@ -698,6 +872,19 @@ class PlaybackViewer(tk.Frame):
                 f"размах пути {_fmt(w.get('path_extent_m', 0), 2)} м · "
                 f"бокс {box}",
             ]
+        if (
+            self.data.has_analytic
+            and 0 <= active_wi < len(self.data.analytic_tracks)
+            and self.data.analytic_tracks[active_wi] is not None
+        ):
+            offset = self.data.analytic_offsets[active_wi]
+            state = "вкл." if self.show.get("analytic") else "выкл."
+            lines += [
+                "",
+                f"Аналитика ({state}, клавиша A): парабола ЦМ + свободное "
+                f"вращение; I: {self.data.analytic_inertia_source}; "
+                f"смещение старта {_fmt(float(np.linalg.norm(offset)), 2)} м.",
+            ]
         if w.get("note"):
             lines += ["", str(w["note"])]
         return "\n".join(lines)
@@ -786,6 +973,8 @@ class PlaybackViewer(tk.Frame):
 
     def _on_toggle(self, key: str, var: tk.BooleanVar) -> None:
         self.show[key] = bool(var.get())
+        if key == "analytic":
+            self._set_selected_text(self._selected_text(self._current_window()))
         self._draw_scene()
 
     def _on_follow(self) -> None:
@@ -802,6 +991,13 @@ class PlaybackViewer(tk.Frame):
             return
         self.follow_var.set(not self.follow_var.get())
         self._on_follow()
+
+    def _toggle_analytic(self) -> None:
+        var = self.toggle_vars.get("analytic")
+        if var is None:
+            return
+        var.set(not var.get())
+        self._on_toggle("analytic", var)
 
     def _on_destroy(self, event) -> None:
         if event.widget is not self:
@@ -896,6 +1092,8 @@ class PlaybackViewer(tk.Frame):
         if self.show["world"]:
             self._draw_world(project)
         if self.auto:
+            if self.show.get("analytic") and self.data.has_analytic:
+                self._draw_analytic(project)
             if self.show["path"]:
                 self._draw_trajectory(project, frame)
             if self.show["box"]:
@@ -933,7 +1131,10 @@ class PlaybackViewer(tk.Frame):
         kind = {"rest": "от покоя", "quasi": "от квазипокоя"}.get(
             w.get("anchor_kind"), "без опоры: v₀ принята нулевой",
         )
-        return f"{w['label']} · старт траектории: {kind}"
+        detail = f"{w['label']} · старт траектории: {kind}"
+        if self.show.get("analytic") and self.data.analytic_frame_at(self.t):
+            detail += " · аналитика вкл."
+        return detail
 
     def _draw_world(self, project) -> None:
         view = self.view
@@ -1026,8 +1227,17 @@ class PlaybackViewer(tk.Frame):
         for _, pts, fill in faces:
             self.canvas.polygon3(pts, fill, outline="#8fe3da", width=1)
 
-    def _draw_sensors(self, project, frame: Frame, *, axes: bool) -> None:
+    def _draw_sensors(
+        self,
+        project,
+        frame: Frame,
+        *,
+        axes: bool,
+        alpha: float | None = None,
+        labels: bool | None = None,
+    ) -> None:
         origin = frame.position if self.auto else _ZERO
+        show_labels = self.show["labels"] if labels is None else labels
         boxes = []
         for i, (verts_b, normals_b, axes_b, center_b) in enumerate(
             self.data.body._sensor_boxes
@@ -1040,6 +1250,8 @@ class PlaybackViewer(tk.Frame):
                 n_world = frame.q.rotate(normal_b)
                 light = 0.48 + 0.52 * max(0.0, n_world.dot(_LIGHT))
                 fill = _hex(tuple(c * light for c in base))
+                if alpha is not None:
+                    fill = _fade(fill, alpha)
                 pts = [verts_w[i] for i in indices]
                 depth = sum(project(p)[2] for p in pts) / len(pts)
                 faces.append((depth, pts, fill))
@@ -1047,16 +1259,28 @@ class PlaybackViewer(tk.Frame):
             boxes.append((project(center_w)[2], center_w, faces, axes_b, i))
         boxes.sort(key=lambda item: item[0], reverse=True)
         for _, center_w, faces, axes_b, i in boxes:
+            base = _SENSOR_COLORS[i % len(_SENSOR_COLORS)]
+            outline = (
+                "#091116" if alpha is None
+                else _fade(_hex(base), min(1.0, alpha + 0.25))
+            )
             for _, pts, fill in faces:
-                self.canvas.polygon3(pts, fill, outline="#091116", width=1)
+                self.canvas.polygon3(pts, fill, outline=outline, width=1)
             if axes:
                 for j, axis_b in enumerate(axes_b):
                     tip = center_w + frame.q.rotate(axis_b) * 0.034
-                    self.canvas.arrow3(center_w, tip, _AXIS_COLORS[j], 1.5)
-            if self.show["labels"]:
+                    color = _AXIS_COLORS[j]
+                    if alpha is not None:
+                        color = _fade(color, alpha)
+                    self.canvas.arrow3(center_w, tip, color, 1.5)
+            if show_labels:
+                label_color = (
+                    "#f1f5f8" if alpha is None
+                    else _fade("#f1f5f8", min(1.0, alpha + 0.2))
+                )
                 self.canvas.label3(
                     center_w, f"S{self.data.body.sensor_ids[i]}",
-                    "#f1f5f8", dx=8, dy=-7,
+                    label_color, dx=8, dy=-7,
                     font=("Helvetica", 10, "bold"),
                 )
 
@@ -1083,6 +1307,7 @@ class PlaybackViewer(tk.Frame):
         semi: np.ndarray,
         origin: Vec3,
         color: str = "#7c94ff",
+        width: float = 1.0,
     ) -> None:
         def to_world(lat: float, lon: float) -> Vec3:
             local = axes @ np.array([
@@ -1095,12 +1320,77 @@ class PlaybackViewer(tk.Frame):
         for ilat in range(1, 4):
             lat = -math.pi / 2 + ilat * math.pi / 4
             pts = [to_world(lat, 2 * math.pi * k / 24) for k in range(25)]
-            self.canvas.polyline3(pts, color, 1.0)
+            self.canvas.polyline3(pts, color, width)
         for ilon in range(8):
             lon = ilon * math.pi / 4
             pts = [to_world(-math.pi / 2 + math.pi * k / 12, lon)
                    for k in range(13)]
-            self.canvas.polyline3(pts, color, 1.0)
+            self.canvas.polyline3(pts, color, width)
+
+    def _draw_analytic(self, project) -> None:
+        """Полупрозрачная аналитическая модель текущего броска."""
+        ghost = self.data.analytic_frame_at(self.t)
+        if ghost is None:
+            return
+        wi = self.data.window_at(self.t)
+        if wi < 0:
+            return
+        track = self.data.analytic_tracks[wi]
+        if track is None:
+            return
+        start = float(self.data.windows[wi]["start_s"])
+        t_rel = _clamp(self.t - start, 0.0, float(track.t[-1]))
+        if self.show["path"]:
+            full = [Vec3(*p) for p in track.position]
+            self.canvas.polyline3(
+                full, _fade(_ANALYTIC_COLOR, _ANALYTIC_ALPHA * 0.8),
+                1.2, dash=(6, 4),
+            )
+            mask = track.t <= t_rel + 1e-9
+            pts = [Vec3(*p) for p in track.position[mask]]
+            if not pts or (
+                track.t[mask][-1] < t_rel - 1e-9 if mask.any() else True
+            ):
+                pts.append(ghost.position)
+            if len(pts) >= 2:
+                self.canvas.polyline3(
+                    pts, _fade(_ANALYTIC_COLOR, _ANALYTIC_ALPHA + 0.15),
+                    2.0,
+                )
+            start_pt = Vec3(*track.position[0])
+            self.canvas.point3(
+                start_pt, 2.8,
+                _fade(_ANALYTIC_COLOR, 0.75),
+                _fade("#081017", 0.5),
+            )
+            if self.show["labels"]:
+                self.canvas.label3(
+                    start_pt, "аналитика",
+                    _fade(_ANALYTIC_COLOR, 0.85),
+                    dx=7, dy=15, font=("Helvetica", 8, "bold"),
+                )
+        if (
+            self.show["ellipsoid"]
+            and self.data.analytic_principal_moments is not None
+            and self.data.analytic_principal_axes is not None
+        ):
+            semi = ellipsoid_semi_axes(
+                self.data.analytic_principal_moments,
+            )
+            self._draw_ellipsoid_mesh(
+                project, ghost.q, self.data.analytic_principal_axes,
+                semi, ghost.position,
+                color=_fade(_ANALYTIC_COLOR, _ANALYTIC_ALPHA),
+            )
+        if self.show["sensors"]:
+            self._draw_sensors(
+                project, ghost, axes=False,
+                alpha=_ANALYTIC_ALPHA, labels=False,
+            )
+        self.canvas.point3(
+            ghost.position, 3.0,
+            _fade("#f4f1de", 0.55), _fade("#071015", 0.5),
+        )
 
     def _draw_principal(self, project, q: Quat) -> None:
         body = self.data.body
