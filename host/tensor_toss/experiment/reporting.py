@@ -47,6 +47,16 @@ def round_rows(values, digits: int) -> list[list[float]]:
     ]
 
 
+def round_matrices(values, digits: int) -> list[list[list[float]]]:
+    return [
+        [
+            [round(float(x), digits) for x in row]
+            for row in matrix
+        ]
+        for matrix in np.asarray(values, float)
+    ]
+
+
 def _relative_mounts(
     sensor_ids: tuple[int, ...],
     positions: np.ndarray,

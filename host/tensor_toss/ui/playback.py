@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 import numpy as np
 
-from body import analytic_throw, inertia_ellipsoid_semiaxes
+from body import analytic_throw, metric_inertia_ellipsoid_semiaxes
 
 from ..model.math3d import Quat, Vec3
 from .passport_view import passport_summary_lines
@@ -109,10 +109,26 @@ def _fmt_vec(values, digits: int = 4) -> str:
 
 def ellipsoid_semi_axes(
     moments,
+    mass: float | None = None,
+    *,
     radius: float = _ELLIPSOID_RADIUS,
 ) -> np.ndarray:
-    """Полуоси эллипсоида инерции, нормированные на максимум `radius`."""
-    semi = inertia_ellipsoid_semiaxes(moments)
+    """Полуоси метрического эллипсоида инерции.
+
+    При заданной массе и абсолютных моментах I_i (кг·м²) возвращает
+    физические полуоси sqrt(I_i/m) в метрах — радиусы инерции. Без массы
+    масштаб условный: sqrt(I_i) нормируется на максимум `radius`.
+    """
+    values = np.asarray(moments, float)
+    if (
+        values.shape != (3,)
+        or not np.all(np.isfinite(values))
+        or np.any(values <= 0.0)
+    ):
+        raise ValueError("principal moments must be positive and finite")
+    if mass is not None:
+        return metric_inertia_ellipsoid_semiaxes(values, mass)
+    semi = np.sqrt(values)
     return semi / max(float(np.max(semi)), 1e-30) * float(radius)
 
 
@@ -228,6 +244,31 @@ class _Track:
             np.asarray(residual, dtype=float).reshape(n)
             if residual is not None else np.zeros(n)
         )
+        raw_inertia = data.get("inertia")
+        if raw_inertia is None:
+            self.inertia: np.ndarray | None = None
+        else:
+            arrays = np.asarray(raw_inertia, dtype=float)
+            if arrays.shape != (n, 3, 3):
+                raise ValueError("playback track inertia has invalid shape")
+            if not np.all(np.isfinite(arrays)):
+                raise ValueError("playback track inertia must be finite")
+            self.inertia = 0.5 * (arrays + np.swapaxes(arrays, 1, 2))
+
+    def shape_at(self, t: float) -> np.ndarray | None:
+        """Интерполированный тензор формы I/tr(I) в B или None."""
+        if self.inertia is None:
+            return None
+        if len(self.t) == 1 or t <= self.t[0]:
+            return self.inertia[0].copy()
+        if t >= self.t[-1]:
+            return self.inertia[-1].copy()
+        hi = int(np.searchsorted(self.t, t, "left"))
+        lo = hi - 1
+        dt = float(self.t[hi] - self.t[lo])
+        u = _clamp(float(t - self.t[lo]) / max(dt, 1e-12), 0.0, 1.0)
+        matrix = self.inertia[lo] * (1.0 - u) + self.inertia[hi] * u
+        return 0.5 * (matrix + matrix.T)
 
     def _frame(self, k: int) -> Frame:
         return Frame(
@@ -307,6 +348,12 @@ class PlaybackData:
         self.t_end = float(self.source["t_end_s"])
         self.auto = replay.get("mode") == "auto" or "timeline" in replay
         self.box_scale_m = float(replay.get("box_scale_m", _DEFAULT_BOX_SCALE_M))
+        self.mass_kg: float | None = None
+        self.absolute_inertia_trace: float | None = None
+        self.ellipsoid_metric = False
+        self.ellipsoid_scale_source = "условный"
+        self.ellipsoid_fallback_radius = max(0.04, 0.68 * self.box_scale_m)
+        self._init_ellipsoid_scale(report)
         self.timeline: _Track | None = None
         self.timeline_window_index: np.ndarray | None = None
         self.window_paths: list[tuple[np.ndarray, np.ndarray]] = []
@@ -343,6 +390,139 @@ class PlaybackData:
             if not isinstance(raw_frames, list) or len(raw_frames) != len(self.windows):
                 raise ValueError("replay.windows must match report.windows")
             self.frames = [_Track(item) for item in raw_frames]
+
+    def _init_ellipsoid_scale(self, report: dict) -> None:
+        """Физический масштаб метрического эллипсоида из паспорта."""
+        passport = report.get("passport")
+        if not isinstance(passport, dict):
+            return
+        try:
+            mass = float(passport.get("mass_kg"))
+        except (TypeError, ValueError):
+            mass = float("nan")
+        if math.isfinite(mass) and mass > 0.0:
+            self.mass_kg = mass
+        trace = None
+        raw = passport.get("absolute_inertia_kg_m2")
+        if raw is not None:
+            try:
+                matrix = np.asarray(raw, float)
+                if matrix.shape == (3, 3) and np.all(np.isfinite(matrix)):
+                    symmetric = 0.5 * (matrix + matrix.T)
+                    if np.all(np.linalg.eigvalsh(symmetric) > 0.0):
+                        trace = float(np.trace(symmetric))
+            except (TypeError, ValueError):
+                trace = None
+        if trace is None:
+            try:
+                value = float(passport.get("absolute_scale_factor_kg_m2"))
+                if math.isfinite(value) and value > 0.0:
+                    trace = value
+            except (TypeError, ValueError):
+                trace = None
+        if trace is not None and math.isfinite(trace) and trace > 0.0:
+            self.absolute_inertia_trace = trace
+        if self.mass_kg is not None and self.absolute_inertia_trace is not None:
+            self.ellipsoid_metric = True
+            self.ellipsoid_scale_source = "паспорт"
+
+    def _ellipsoid_from_shape(
+        self,
+        shape: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """(полуоси, главные оси в B) по тензору формы I/tr(I)."""
+        matrix = np.asarray(shape, float)
+        if matrix.shape != (3, 3) or not np.all(np.isfinite(matrix)):
+            return None
+        matrix = 0.5 * (matrix + matrix.T)
+        trace = float(np.trace(matrix))
+        if not math.isfinite(trace) or trace <= 0.0:
+            return None
+        values, axes = np.linalg.eigh(matrix / trace)
+        if not np.all(np.isfinite(values)) or values[0] <= 0.0:
+            return None
+        for j in range(3):
+            k = int(np.argmax(np.abs(axes[:, j])))
+            if axes[k, j] < 0.0:
+                axes[:, j] *= -1.0
+        if self.ellipsoid_metric:
+            abs_values = values * self.absolute_inertia_trace
+            try:
+                semi = metric_inertia_ellipsoid_semiaxes(
+                    abs_values, self.mass_kg,
+                )
+            except ValueError:
+                return None
+        else:
+            relative = np.sqrt(values)
+            semi = (
+                relative / max(float(relative[-1]), 1e-30)
+                * self.ellipsoid_fallback_radius
+            )
+        return semi, axes
+
+    def _diagonal_shape(self, ratios) -> np.ndarray:
+        values = np.maximum(np.asarray(ratios, float).reshape(3), 1e-12)
+        total = float(values.sum())
+        if not math.isfinite(total) or total <= 0.0:
+            return np.eye(3) / 3.0
+        return np.diag(values / total)
+
+    def ellipsoid_at(
+        self,
+        t_abs: float,
+        window_index: int | None = None,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Метрический эллипсоид инерции: (полуоси, главные оси B)."""
+        if self.auto:
+            assert self.timeline is not None
+            shape = self.timeline.shape_at(t_abs)
+            state = self._ellipsoid_from_shape(shape) if shape is not None else None
+            if state is not None:
+                return state
+            frame = self.timeline.at(t_abs)
+            return self._ellipsoid_from_shape(self._diagonal_shape(
+                [frame.ratios.x, frame.ratios.y, frame.ratios.z],
+            ))
+        wi = 0 if window_index is None else int(window_index)
+        if 0 <= wi < len(self.frames):
+            track = self.frames[wi]
+            start = float(self.windows[wi]["start_s"])
+            shape = track.shape_at(t_abs - start)
+            if shape is not None:
+                state = self._ellipsoid_from_shape(shape)
+                if state is not None:
+                    return state
+        return self._ellipsoid_from_shape(self.body.inertia)
+
+    def analytic_ellipsoid(self) -> tuple[np.ndarray, np.ndarray] | None:
+        if (
+            self.analytic_principal_moments is None
+            or self.analytic_principal_axes is None
+        ):
+            return None
+        moments = np.asarray(self.analytic_principal_moments, float)
+        axes = np.asarray(self.analytic_principal_axes, float)
+        if (
+            self.analytic_inertia_source == "паспорт"
+            and self.mass_kg is not None
+        ):
+            try:
+                return (
+                    metric_inertia_ellipsoid_semiaxes(moments, self.mass_kg),
+                    axes,
+                )
+            except ValueError:
+                return None
+        trace = float(np.sum(moments))
+        if not math.isfinite(trace) or trace <= 0.0 or np.any(moments <= 0.0):
+            return None
+        relative = np.sqrt(moments / trace)
+        semi = (
+            relative / max(float(relative[-1]), 1e-30)
+            * self.ellipsoid_fallback_radius
+        )
+        return semi, axes
 
     def _analytic_inertia(
         self,
@@ -805,20 +985,37 @@ class PlaybackViewer(tk.Frame):
             f"cm {_fmt(diag.get('cm_residual', 0), 3)} · "
             f"rotation {_fmt(diag.get('rotation_residual', 0), 3)}",
         ]
+        if self.data.ellipsoid_metric:
+            scale_line = (
+                "Эллипсоид инерции — метрический rᵀ(I/m)⁻¹r=1 по полному "
+                "I(t): полуоси √(I_i/m) (радиусы инерции, м), оси — главные "
+                f"оси I(t); масштаб из паспорта: m={_fmt(self.data.mass_kg, 3)} кг, "
+                f"tr I={self.data.absolute_inertia_trace:.6g} кг·м²."
+            )
+        else:
+            scale_line = (
+                "Эллипсоид инерции — по полному I(t)/tr I, оси — главные оси "
+                "I(t); полуоси √(I_i/tr I) в условном масштабе "
+                f"(max {_fmt(self.data.ellipsoid_fallback_radius, 3)} м), "
+                "т.к. в паспорте нет массы и absolute_inertia_kg_m2."
+            )
         if self.auto:
+            full = (
+                self.data.timeline is not None
+                and self.data.timeline.inertia is not None
+            )
+            lead = (
+                "Скользящий эллипсоид I(t) обновляется по кадрам; "
+                if full else
+                "В отчёте нет полного inertia — используется диагональ I_B(t); "
+            )
             lines += [
                 "",
-                "Эллипсоид I(t) строится по диагональным моментам I_B(t) "
-                "в фиксированных осях B (S0): полуоси ∝ 1/√I_ii, вращается "
-                "вместе с телом; бокс единичного объёма доступен "
+                lead + scale_line + " Бокс единичного объёма доступен "
                 "переключателем.",
             ]
         else:
-            lines += [
-                "",
-                "Свободный полёт даёт форму I/tr(I); эллипсоид показан "
-                "в условном масштабе.",
-            ]
+            lines += ["", scale_line]
         passport = self.report.get("passport")
         if isinstance(passport, dict):
             lines += ["", passport_summary_lines(passport)]
@@ -1285,18 +1482,23 @@ class PlaybackViewer(tk.Frame):
                 )
 
     def _draw_auto_ellipsoid(self, project, frame: Frame) -> None:
-        # Скользящая форма I(t) в осях B: диагональные моменты трека
-        # (ratios) задают полуоси, ориентация совпадает с осями B тела.
-        semi = ellipsoid_semi_axes(frame.ratios)
+        # Метрический эллипсоид инерции по полному I(t): главные оси и
+        # полуоси sqrt(I_i/m) с физическим масштабом из паспорта.
+        state = self.data.ellipsoid_at(self.t)
+        if state is None:
+            return
+        semi, axes = state
         self._draw_ellipsoid_mesh(
-            project, frame.q, np.eye(3), semi, frame.position,
+            project, frame.q, axes, semi, frame.position,
         )
 
     def _draw_ellipsoid(self, project, q: Quat) -> None:
-        body = self.data.body
-        semi = ellipsoid_semi_axes(body.moments)
+        state = self.data.ellipsoid_at(self.t, self.wi)
+        if state is None:
+            return
+        semi, axes = state
         self._draw_ellipsoid_mesh(
-            project, q, body.principal_axes, semi, _ZERO,
+            project, q, axes, semi, _ZERO,
         )
 
     def _draw_ellipsoid_mesh(
@@ -1369,19 +1571,15 @@ class PlaybackViewer(tk.Frame):
                     _fade(_ANALYTIC_COLOR, 0.85),
                     dx=7, dy=15, font=("Helvetica", 8, "bold"),
                 )
-        if (
-            self.show["ellipsoid"]
-            and self.data.analytic_principal_moments is not None
-            and self.data.analytic_principal_axes is not None
-        ):
-            semi = ellipsoid_semi_axes(
-                self.data.analytic_principal_moments,
-            )
-            self._draw_ellipsoid_mesh(
-                project, ghost.q, self.data.analytic_principal_axes,
-                semi, ghost.position,
-                color=_fade(_ANALYTIC_COLOR, _ANALYTIC_ALPHA),
-            )
+        if self.show["ellipsoid"]:
+            state = self.data.analytic_ellipsoid()
+            if state is not None:
+                semi, axes = state
+                self._draw_ellipsoid_mesh(
+                    project, ghost.q, axes,
+                    semi, ghost.position,
+                    color=_fade(_ANALYTIC_COLOR, _ANALYTIC_ALPHA),
+                )
         if self.show["sensors"]:
             self._draw_sensors(
                 project, ghost, axes=False,

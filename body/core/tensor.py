@@ -97,14 +97,39 @@ def equivalent_ellipsoid(mass: float, moments: np.ndarray) -> dict[str, float]:
 
 
 def inertia_ellipsoid_semiaxes(moments: np.ndarray) -> np.ndarray:
-    """Полуоси эллипсоида инерции x^T I x = 1: 1/sqrt(I_i).
+    """Полуоси индикатрисы x^T I x = 1: 1/sqrt(I_i).
 
     В отличие от `equivalent_ellipsoid`, это геометрический эллипсоид
     тензора (для любого положительно определённого I), а не модель
-    однородного тела с той же массой.
+    однородного тела с той же массой. Это безразмерная форма в обратном
+    масштабе; метрический эллипсоид инерции в метрах с полуосями-радиусами
+    инерции даёт `metric_inertia_ellipsoid_semiaxes`.
     """
     m = np.asarray(moments, float)
     if (m.shape != (3,) or not np.all(np.isfinite(m))
             or np.any(m <= 0.0)):
         raise ValueError("principal moments must be positive and finite")
     return 1.0 / np.sqrt(m)
+
+
+def metric_inertia_ellipsoid_semiaxes(
+    moments: np.ndarray,
+    mass: float,
+) -> np.ndarray:
+    """Полуоси метрического эллипсоида инерции в метрах: sqrt(I_i / m).
+
+    Это эллипсоид r^T (I/m)^{-1} r = 1 с центром в ЦМ. В главных осях его
+    полуоси равны радиусам инерции k_i = sqrt(I_i/m); для абсолютного
+    тензора I (кг·м²) и массы m (кг) они имеют физический масштаб длины (м).
+    В отличие от `inertia_ellipsoid_semiaxes` (индикатриса x^T I x = 1 с
+    полуосями 1/sqrt(I_i)) и `equivalent_ellipsoid` (однородное тело с той
+    же массой и моментами), это метрика тела в пространстве координат.
+    """
+    m = np.asarray(moments, float)
+    if (m.shape != (3,) or not np.all(np.isfinite(m))
+            or np.any(m <= 0.0)):
+        raise ValueError("principal moments must be positive and finite")
+    mass_value = float(mass)
+    if not np.isfinite(mass_value) or mass_value <= 0.0:
+        raise ValueError("mass must be positive and finite")
+    return np.sqrt(m / mass_value)

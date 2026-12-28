@@ -34,6 +34,7 @@ from body import (
     format_markdown,
     inertia_ellipsoid_semiaxes,
     integrate_motion,
+    metric_inertia_ellipsoid_semiaxes,
     load_host_csv,
     pendulum_scale,
     physical_pendulum,
@@ -115,6 +116,26 @@ def test_tensor_algebra():
             raise AssertionError("inertia ellipsoid needs positive moments")
     assert np.allclose(radii_of_gyration(mass, box_I),
                        np.sqrt(box_I / mass))
+    metric = metric_inertia_ellipsoid_semiaxes(box_I, mass)
+    assert np.allclose(metric, np.sqrt(box_I / mass))
+    assert np.allclose(metric, radii_of_gyration(mass, box_I))
+    # Для однородного шара k = sqrt(2/5) R, а не R эквивалентного тела.
+    sphere_I = (2.0 / 5.0) * 0.4 * 0.1 ** 2 * np.eye(3)
+    assert np.allclose(
+        metric_inertia_ellipsoid_semiaxes(np.diag(sphere_I), 0.4),
+        np.sqrt(2.0 / 5.0) * 0.1,
+    )
+    for bad_moments, bad_mass in [
+        ([1.0, 0.0, 1.0], 1.0), ([1.0, -1.0, 1.0], 1.0),
+        ([1.0, np.nan, 1.0], 1.0), ([1.0, 2.0, 3.0], 0.0),
+        ([1.0, 2.0, 3.0], -1.0), ([1.0, 2.0, 3.0], np.nan),
+    ]:
+        try:
+            metric_inertia_ellipsoid_semiaxes(bad_moments, bad_mass)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("metric inertia ellipsoid input must be valid")
     try:
         equivalent_box(1.0, np.array([1.0, 1.0, 3.0]))
     except ValueError:
@@ -676,6 +697,11 @@ def test_auto_detect_track_trajectory():
     )
     assert np.allclose(track.axes, np.eye(3))
     assert np.allclose(track.ratios.max(axis=1), 1.0)
+    assert track.inertia.shape == (len(traj.t), 3, 3)
+    assert np.allclose(track.inertia, np.swapaxes(track.inertia, 1, 2))
+    assert np.allclose(np.trace(track.inertia, axis1=1, axis2=2), 1.0)
+    assert np.all(np.linalg.eigvalsh(track.inertia) > 0.0)
+    assert np.all(np.isfinite(track.inertia))
     assert np.all(track.residual < 0.02)
 
     release = int(traj.diagnostics["release_index"])
@@ -683,6 +709,8 @@ def test_auto_detect_track_trajectory():
         track, traj, motion, start_time=float(flight.t[release]),
     )
     assert len(frames.t) == len(traj.t)
+    assert frames.inertia.shape == (len(traj.t), 3, 3)
+    assert np.allclose(frames.inertia, track.inertia)
     assert np.array_equal(frames.box_q, frames.q)
     assert np.allclose(np.linalg.norm(frames.q, axis=1), 1.0, atol=1e-6)
     sparse = replay_frames(
@@ -705,6 +733,11 @@ def test_auto_detect_track_trajectory():
     assert timeline.t[0] == flight.t[0]
     assert timeline.t[-1] == flight.t[-1]
     assert set(timeline.window_index) == {-1, 0}
+    assert timeline.inertia.shape == (len(timeline.t), 3, 3)
+    assert np.allclose(
+        np.trace(timeline.inertia, axis1=1, axis2=2), 1.0, atol=1e-6,
+    )
+    assert np.all(np.linalg.eigvalsh(timeline.inertia) > 0.0)
     assert np.array_equal(timeline.box_q, timeline.q)
     assert np.allclose(np.linalg.norm(timeline.q, axis=1), 1.0, atol=1e-6)
     assert np.all(np.isfinite(timeline.position))

@@ -39,6 +39,7 @@ from .reporting import (
     body_report_payload,
     fmt_vec,
     passport_summary_payload,
+    round_matrices,
     round_rows,
     round_values,
     source_payload,
@@ -54,6 +55,7 @@ REPLAY_QUAT_DECIMALS = 6
 REPLAY_OMEGA_DECIMALS = 4
 REPLAY_SIDE_DECIMALS = 4
 REPLAY_RATIO_DECIMALS = 4
+REPLAY_INERTIA_DECIMALS = 6
 
 
 def _load_passport(path: str | Path | None) -> dict[str, Any] | None:
@@ -185,6 +187,7 @@ def _serialize_frames(frames) -> dict:
         "box_q": round_rows(frames.box_q, REPLAY_QUAT_DECIMALS),
         "box_sides": round_rows(frames.box_sides, REPLAY_SIDE_DECIMALS),
         "ratios": round_rows(frames.ratios, REPLAY_RATIO_DECIMALS),
+        "inertia": round_matrices(frames.inertia, REPLAY_INERTIA_DECIMALS),
         "residual": round_values(frames.residual, REPLAY_RATIO_DECIMALS),
     }
 
@@ -202,6 +205,7 @@ def _serialize_timeline(timeline) -> dict:
         "box_q": round_rows(timeline.box_q, REPLAY_QUAT_DECIMALS),
         "box_sides": round_rows(timeline.box_sides, REPLAY_SIDE_DECIMALS),
         "ratios": round_rows(timeline.ratios, REPLAY_RATIO_DECIMALS),
+        "inertia": round_matrices(timeline.inertia, REPLAY_INERTIA_DECIMALS),
         "residual": round_values(timeline.residual, REPLAY_RATIO_DECIMALS),
         "window_index": [int(x) for x in timeline.window_index],
     }
@@ -361,12 +365,13 @@ def build_replay_report(
         }
 
     limitations = [
-        "Свободный полёт даёт только форму I/tr(I): скользящий эллипсоид I(t) "
-        "и пропорциональный бокс строятся в фиксированных осях B (S0) по "
-        "диагонали I_xx, I_yy, I_zz в B (внедиагональные компоненты не "
-        "отображаются); полуоси эллипсоида ∝ 1/√I_ii, бокс нормирован на "
-        "единичный объём. Это условная диагностика формы, а не абсолютные "
-        "габариты тела.",
+        "Свободный полёт даёт только форму I/tr(I). Скользящий метрический "
+        "эллипсоид инерции строится в плеере по полному I(t) (с "
+        "внедиагональными компонентами): его оси — главные оси I(t), "
+        "полуоси √(I_i/m) (радиусы инерции, м) при наличии массы и "
+        "absolute_inertia_kg_m2 в паспорте; без паспорта масштаб условный. "
+        "Пропорциональный бокс по-прежнему строится по диагонали I_B(t), "
+        "внедиагональные компоненты в него не входят, объём единичный.",
         "Траектория — интеграл собственного ускорения от последнего покоя "
         "или квазипокоя с v=0; при anchor_kind='none' начальная скорость "
         "неизвестна и траектория условна.",
@@ -534,9 +539,12 @@ def format_replay_report_markdown(report: dict) -> str:
         "выделены на шкале и в списке, внутри окон используются точные "
         "траектория и скользящая форма I(t), а вне окон тело и форма "
         "дорисовываются приближённо. По умолчанию вместо бокса показан "
-        "скользящий эллипсоид инерции I(t) по диагональным моментам в "
-        "фиксированных осях B (датчика S0); он вращается вместе с корпусами "
-        "датчиков, а пропорциональный бокс включается переключателем. "
+        "скользящий метрический эллипсоид инерции I(t): по полному тензору "
+        "I/tr(I) в B на каждом кадре берутся главные оси I(t), а полуоси "
+        "√(I_i/m) (радиусы инерции) получают физический масштаб из массы и "
+        "absolute_inertia_kg_m2 паспорта; без паспорта масштаб условный. "
+        "Он вращается вместе с корпусами датчиков, а пропорциональный бокс "
+        "включается переключателем. "
         "Камера автоматически охватывает все траектории; ЛКМ вращает её, "
         "ПКМ / Shift+ЛКМ / средняя кнопка двигает параллельно экрану, "
         "колесо меняет масштаб, `R` или двойной клик сбрасывает вид.",

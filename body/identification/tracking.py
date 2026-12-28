@@ -50,7 +50,9 @@ class InertiaTrack:
 
     `axes` — фиксированный базис бокса в B (единичная матрица: оси B/S0);
     `ratios` — отношения диагональных моментов в B к максимальному;
-    `box_sides` — стороны бокса вдоль осей B (произведение сторон = 1).
+    `box_sides` — стороны бокса вдоль осей B (произведение сторон = 1);
+    `inertia` — полный сырой тензор формы I/tr(I) в B (N, 3, 3), включая
+    внедиагональные компоненты (до проекции диагонали для бокса).
     """
 
     t: np.ndarray
@@ -60,6 +62,7 @@ class InertiaTrack:
     valid: np.ndarray
     residual: np.ndarray
     condition: np.ndarray
+    inertia: np.ndarray
 
 
 def _cumulative_columns(
@@ -404,6 +407,7 @@ def track_inertia_shape(
     ratios = np.tile(ref_ratios, (n, 1))
     sides = np.tile(ref_sides, (n, 1))
     axes = np.tile(np.eye(3), (n, 1, 1))
+    inertia_frames = np.tile(reference, (n, 1, 1))
     valid = np.zeros(n, dtype=bool)
     residual = np.ones(n)
     condition = np.zeros(n)
@@ -435,6 +439,7 @@ def track_inertia_shape(
             continue
         inertia /= inertia_trace
         components /= inertia_trace
+        inertia_frames[k] = inertia
         axis_moments = np.diag(inertia)
         projected = _project_axis_moments(axis_moments, ref_axis)
         if not np.all(np.isfinite(projected)) or np.any(projected <= 0.0):
@@ -460,6 +465,7 @@ def track_inertia_shape(
             ratios[k] = ratios[nearest]
             sides[k] = sides[nearest]
             axes[k] = axes[nearest]
+            inertia_frames[k] = inertia_frames[nearest]
             residual[k] = residual[nearest]
             condition[k] = condition[nearest]
     return InertiaTrack(
@@ -470,6 +476,7 @@ def track_inertia_shape(
         valid=valid,
         residual=residual,
         condition=condition,
+        inertia=inertia_frames,
     )
 
 

@@ -37,6 +37,7 @@ class ReplayFrames:
     position: np.ndarray       # (N, 3) ЦМ в мире
     box_sides: np.ndarray      # (N, 3) стороны бокса единичного объёма
     ratios: np.ndarray         # (N, 3)
+    inertia: np.ndarray        # (N, 3, 3) полный I/tr(I) в осях B
     residual: np.ndarray       # (N,)
 
     @property
@@ -335,6 +336,7 @@ def replay_frames(
         position=np.asarray(traj.position, float)[keep].copy(),
         box_sides=np.asarray(track.box_sides, float)[order][keep].copy(),
         ratios=np.asarray(track.ratios, float)[order][keep].copy(),
+        inertia=np.asarray(track.inertia, float)[order][keep].copy(),
         residual=np.asarray(track.residual, float)[order][keep].copy(),
     )
 
@@ -359,6 +361,7 @@ def _interp_window(
             "q": frames.q[lo], "omega": frames.omega[lo],
             "position": frames.position[lo],
             "box_sides": frames.box_sides[lo], "ratios": frames.ratios[lo],
+            "inertia": frames.inertia[lo],
             "residual": float(frames.residual[lo]),
         }
     return {
@@ -367,6 +370,9 @@ def _interp_window(
         "position": frames.position[lo] * (1.0 - u) + frames.position[hi] * u,
         "box_sides": frames.box_sides[lo] * (1.0 - u) + frames.box_sides[hi] * u,
         "ratios": frames.ratios[lo] * (1.0 - u) + frames.ratios[hi] * u,
+        "inertia": (
+            frames.inertia[lo] * (1.0 - u) + frames.inertia[hi] * u
+        ),
         "residual": float(
             frames.residual[lo] * (1.0 - u) + frames.residual[hi] * u
         ),
@@ -630,7 +636,8 @@ def replay_timeline(
         ], float)
 
     omega_out, position_out = [], []
-    box_sides_out, ratios_out, residual_out, win_out = [], [], [], []
+    box_sides_out, ratios_out, inertia_out, residual_out = [], [], [], []
+    win_out = []
     q_out = np.empty((len(times), 4))
     for k, t in enumerate(times):
         wi = _window_at(float(t), windows)
@@ -641,6 +648,7 @@ def replay_timeline(
             position_out.append(fr["position"])
             box_sides_out.append(fr["box_sides"])
             ratios_out.append(fr["ratios"])
+            inertia_out.append(fr["inertia"])
             residual_out.append(fr["residual"])
             win_out.append(wi)
             continue
@@ -655,6 +663,7 @@ def replay_timeline(
         ib = int(idx_b_all[k])
         box_sides_out.append(np.asarray(bg.box_sides[ib], float))
         ratios_out.append(np.asarray(bg.ratios[ib], float))
+        inertia_out.append(np.asarray(bg.inertia[ib], float))
         residual_out.append(float(bg.residual[ib]))
         win_out.append(-1)
 
@@ -666,6 +675,7 @@ def replay_timeline(
         position=np.asarray(position_out, float),
         box_sides=np.asarray(box_sides_out, float),
         ratios=np.asarray(ratios_out, float),
+        inertia=np.asarray(inertia_out, float),
         residual=np.asarray(residual_out, float),
         t_start_s=float(t_start),
         t_end_s=float(t_end),

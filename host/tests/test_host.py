@@ -1179,6 +1179,22 @@ def test_replay_report_export():
             assert np.allclose(np.prod(sides, axis=1), 1.0, atol=2e-3)
 
         timeline = payload["replay"]["timeline"]
+        assert len(timeline["inertia"]) == len(timeline["t"])
+        assert all(
+            len(matrix) == 3 and all(len(row) == 3 for row in matrix)
+            for matrix in timeline["inertia"]
+        )
+        inertia_arr = np.asarray(timeline["inertia"], float)
+        assert np.allclose(
+            np.trace(inertia_arr, axis1=1, axis2=2), 1.0, atol=2e-5,
+        )
+        assert np.all(np.linalg.eigvalsh(inertia_arr) > 0.0)
+        for frame in frames:
+            inertia_frames = np.asarray(frame["inertia"], float)
+            assert inertia_frames.shape == (len(frame["t"]), 3, 3)
+            assert np.allclose(
+                np.trace(inertia_frames, axis1=1, axis2=2), 1.0, atol=2e-5,
+            )
         assert timeline["t_start_s"] == report["source"]["t_start_s"]
         assert timeline["t_end_s"] == report["source"]["t_end_s"]
         assert 0.0 < timeline["fps"] <= 60.0
@@ -1249,7 +1265,16 @@ def test_replay_report_export():
         playback = PlaybackData(report2)
         assert playback.auto and playback.timeline is not None
         assert len(playback.window_paths) == 2
+        assert not playback.ellipsoid_metric
+        assert playback.ellipsoid_scale_source == "условный"
         first_start = report2["windows"][0]["start_s"]
+        state2 = playback.ellipsoid_at(first_start)
+        assert state2 is not None
+        approx0, approx_axes = state2
+        assert np.max(np.abs(approx0)) <= playback.ellipsoid_fallback_radius + 1e-9
+        assert np.allclose(approx_axes.T @ approx_axes, np.eye(3), atol=1e-6)
+        assert playback.timeline.shape_at(first_start) is not None
+        assert playback.analytic_ellipsoid() is not None
         assert playback.window_at(first_start + 0.01) == 0
         frame = playback.frame_at(first_start, 0)
         assert np.isfinite((
@@ -1333,6 +1358,30 @@ def test_replay_report_export():
         playback3 = PlaybackData(report3)
         assert playback3.analytic_inertia_source == "паспорт"
         assert np.allclose(playback3.analytic_inertia, I_true)
+        assert playback3.ellipsoid_metric is True
+        assert playback3.ellipsoid_scale_source == "паспорт"
+        assert np.isclose(playback3.mass_kg, 0.35)
+        assert np.isclose(
+            playback3.absolute_inertia_trace, float(np.trace(I_true)),
+        )
+        state3 = playback3.ellipsoid_at(first_start, 0)
+        assert state3 is not None
+        semi3, axes3 = state3
+        abs_semi = np.sqrt(np.linalg.eigvalsh(I_true) / 0.35)
+        assert semi3.shape == (3,) and axes3.shape == (3, 3)
+        assert np.all(np.isfinite(semi3)) and np.all(semi3 > 0.0)
+        assert np.isclose(
+            np.prod(semi3), np.prod(abs_semi), rtol=2e-2,
+        )
+        assert np.allclose(axes3.T @ axes3, np.eye(3), atol=1e-6)
+        assert np.linalg.det(axes3) > 0.0
+        analytic_state3 = playback3.analytic_ellipsoid()
+        assert analytic_state3 is not None
+        assert np.allclose(
+            analytic_state3[0], np.sqrt(np.linalg.eigvalsh(I_true) / 0.35),
+        )
+        # Демо-артефакты с паспортом: полный I(t) в timeline даёт
+        # физический масштаб (радиусы инерции ≈ 4–7 см у тела A).
 
         cli_out = root / "cli"
         stdout = io.StringIO()
@@ -1448,9 +1497,12 @@ def test_playback_camera_and_trajectory_window():
 
 def test_demo_artifacts_and_views():
     semi = ellipsoid_semi_axes([0.25, 1.0, 0.5], radius=0.08)
-    assert abs(semi[0] - 0.08) < 1e-12
-    assert abs(semi[1] - 0.04) < 1e-12
+    assert abs(semi[0] - 0.04) < 1e-12
+    assert abs(semi[1] - 0.08) < 1e-12
     assert abs(semi[2] - 0.04 * math.sqrt(2.0)) < 1e-12
+    masses = 0.5
+    metric = ellipsoid_semi_axes([0.25, 1.0, 0.5], masses)
+    assert np.allclose(metric, np.sqrt(np.array([0.25, 1.0, 0.5]) / masses))
     try:
         ellipsoid_semi_axes([1.0, 0.0, 1.0])
     except ValueError:
@@ -1491,6 +1543,19 @@ def test_demo_artifacts_and_views():
             assert np.all(np.asarray(frame.ratios) > 0.0)
             assert playback.has_analytic
             assert playback.analytic_inertia_source == "паспорт"
+            assert playback.ellipsoid_metric
+            assert playback.mass_kg is not None
+            assert playback.absolute_inertia_trace is not None
+            assert playback.timeline is not None
+            assert playback.timeline.inertia is not None
+            state = playback.ellipsoid_at(first)
+            assert state is not None
+            semi, axes = state
+            # Полуоси — радиусы инерции тела A (метры), а не условный
+            # нормированный радиус: порядка 4–7 см.
+            assert np.all((semi > 0.02) & (semi < 0.12)), semi
+            assert np.allclose(axes.T @ axes, np.eye(3), atol=1e-6)
+            assert playback.analytic_ellipsoid() is not None
             assert len(playback.analytic_tracks) == len(playback.windows)
             assert all(track is not None for track in playback.analytic_tracks)
             ghost = playback.analytic_frame_at(
