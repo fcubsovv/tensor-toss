@@ -345,8 +345,9 @@ reports/<body_id>/<YYYYMMDD_HHMMSS>/
   кроме `q`, `omega`, `position`, `box_sides`, `ratios`, полный тензор формы
   `inertia` (`N×3×3`, $I/\operatorname{tr}I$ в осях B, с внедиагональными
   компонентами). По нему плеер строит скользящий метрический эллипсоид
-  инерции; при наличии в `passport` массы и `absolute_inertia_kg_m2`
-  полуоси $\sqrt{I_i/m}$ получают физический масштаб (м).
+  инерции (индикатрису $x^T I x=\text{const}$, полуоси $\propto 1/\sqrt{I_i}$);
+  при наличии в `passport` массы и `absolute_inertia_kg_m2` общий масштаб
+  $k_g^2$, $k_g=(\det(I/m))^{1/6}$, даёт физические метры.
 - `vpv.body_passport.v1` (`reports/A/passport/passport.json`) открывается
   `--view` как текстовое окно результатов паспорта.
 - `vpv.pendulum_demo.v1` (`reports/A/demo/pendulum_*.json`) содержит

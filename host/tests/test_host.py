@@ -1367,7 +1367,7 @@ def test_replay_report_export():
         state3 = playback3.ellipsoid_at(first_start, 0)
         assert state3 is not None
         semi3, axes3 = state3
-        abs_semi = np.sqrt(np.linalg.eigvalsh(I_true) / 0.35)
+        abs_semi = ellipsoid_semi_axes(np.linalg.eigvalsh(I_true), 0.35)
         assert semi3.shape == (3,) and axes3.shape == (3, 3)
         assert np.all(np.isfinite(semi3)) and np.all(semi3 > 0.0)
         assert np.isclose(
@@ -1377,9 +1377,7 @@ def test_replay_report_export():
         assert np.linalg.det(axes3) > 0.0
         analytic_state3 = playback3.analytic_ellipsoid()
         assert analytic_state3 is not None
-        assert np.allclose(
-            analytic_state3[0], np.sqrt(np.linalg.eigvalsh(I_true) / 0.35),
-        )
+        assert np.allclose(analytic_state3[0], abs_semi)
         # Демо-артефакты с паспортом: полный I(t) в timeline даёт
         # физический масштаб (радиусы инерции ≈ 4–7 см у тела A).
 
@@ -1497,12 +1495,15 @@ def test_playback_camera_and_trajectory_window():
 
 def test_demo_artifacts_and_views():
     semi = ellipsoid_semi_axes([0.25, 1.0, 0.5], radius=0.08)
-    assert abs(semi[0] - 0.04) < 1e-12
-    assert abs(semi[1] - 0.08) < 1e-12
+    assert abs(semi[0] - 0.08) < 1e-12
+    assert abs(semi[1] - 0.04) < 1e-12
     assert abs(semi[2] - 0.04 * math.sqrt(2.0)) < 1e-12
     masses = 0.5
     metric = ellipsoid_semi_axes([0.25, 1.0, 0.5], masses)
-    assert np.allclose(metric, np.sqrt(np.array([0.25, 1.0, 0.5]) / masses))
+    k = np.sqrt(np.array([0.25, 1.0, 0.5]) / masses)
+    k_g = float(np.prod(k) ** (1.0 / 3.0))
+    assert np.allclose(metric, k_g ** 2 / k)
+    assert np.allclose(metric * np.sqrt([0.25, 1.0, 0.5]), metric[0] * 0.5)
     try:
         ellipsoid_semi_axes([1.0, 0.0, 1.0])
     except ValueError:

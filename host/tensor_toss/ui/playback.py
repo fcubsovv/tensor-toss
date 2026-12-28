@@ -113,11 +113,13 @@ def ellipsoid_semi_axes(
     *,
     radius: float = _ELLIPSOID_RADIUS,
 ) -> np.ndarray:
-    """Полуоси метрического эллипсоида инерции.
+    """Полуоси эллипсоида инерции (индикатрисы x^T I x = const).
 
-    При заданной массе и абсолютных моментах I_i (кг·м²) возвращает
-    физические полуоси sqrt(I_i/m) в метрах — радиусы инерции. Без массы
-    масштаб условный: sqrt(I_i) нормируется на максимум `radius`.
+    Полуоси пропорциональны I_i^{-1/2}. При заданной массе и абсолютных I_i
+    (кг·м²) общий масштаб выбирается по k_g^2, k_g=(det(I/m))^{1/6}, и
+    полуоси получаются в метрах (совпадает с объёмом эллипсоида радиусов
+    инерции). Без массы масштаб условный: 1/sqrt(I_i) нормируется на
+    максимум `radius`.
     """
     values = np.asarray(moments, float)
     if (
@@ -128,7 +130,7 @@ def ellipsoid_semi_axes(
         raise ValueError("principal moments must be positive and finite")
     if mass is not None:
         return metric_inertia_ellipsoid_semiaxes(values, mass)
-    semi = np.sqrt(values)
+    semi = 1.0 / np.sqrt(values)
     return semi / max(float(np.max(semi)), 1e-30) * float(radius)
 
 
@@ -454,9 +456,9 @@ class PlaybackData:
             except ValueError:
                 return None
         else:
-            relative = np.sqrt(values)
+            relative = 1.0 / np.sqrt(values)
             semi = (
-                relative / max(float(relative[-1]), 1e-30)
+                relative / max(float(np.max(relative)), 1e-30)
                 * self.ellipsoid_fallback_radius
             )
         return semi, axes
@@ -517,9 +519,9 @@ class PlaybackData:
         trace = float(np.sum(moments))
         if not math.isfinite(trace) or trace <= 0.0 or np.any(moments <= 0.0):
             return None
-        relative = np.sqrt(moments / trace)
+        relative = 1.0 / np.sqrt(moments / trace)
         semi = (
-            relative / max(float(relative[-1]), 1e-30)
+            relative / max(float(np.max(relative)), 1e-30)
             * self.ellipsoid_fallback_radius
         )
         return semi, axes
@@ -987,15 +989,18 @@ class PlaybackViewer(tk.Frame):
         ]
         if self.data.ellipsoid_metric:
             scale_line = (
-                "Эллипсоид инерции — метрический rᵀ(I/m)⁻¹r=1 по полному "
-                "I(t): полуоси √(I_i/m) (радиусы инерции, м), оси — главные "
-                f"оси I(t); масштаб из паспорта: m={_fmt(self.data.mass_kg, 3)} кг, "
-                f"tr I={self.data.absolute_inertia_trace:.6g} кг·м²."
+                "Эллипсоид инерции — индикатриса xᵀ I x=const по полному "
+                "I(t): оси — главные оси I(t), полуоси ∝ 1/√I_i; общий "
+                "масштаб из паспорта (m="
+                f"{_fmt(self.data.mass_kg, 3)} кг, "
+                f"tr I={self.data.absolute_inertia_trace:.6g} кг·м²) "
+                "выбран по k_g²=(det(I/m))^{1/3} (объём как у эллипсоида "
+                "радиусов инерции), м."
             )
         else:
             scale_line = (
-                "Эллипсоид инерции — по полному I(t)/tr I, оси — главные оси "
-                "I(t); полуоси √(I_i/tr I) в условном масштабе "
+                "Эллипсоид инерции — индикатриса xᵀ I x=const по полному "
+                "I(t)/tr I: полуоси ∝ 1/√(I_i/tr I) в условном масштабе "
                 f"(max {_fmt(self.data.ellipsoid_fallback_radius, 3)} м), "
                 "т.к. в паспорте нет массы и absolute_inertia_kg_m2."
             )
@@ -1483,7 +1488,7 @@ class PlaybackViewer(tk.Frame):
 
     def _draw_auto_ellipsoid(self, project, frame: Frame) -> None:
         # Метрический эллипсоид инерции по полному I(t): главные оси и
-        # полуоси sqrt(I_i/m) с физическим масштабом из паспорта.
+        # полуоси ∝ 1/sqrt(I_i) с физическим масштабом k_g^2 из паспорта.
         state = self.data.ellipsoid_at(self.t)
         if state is None:
             return

@@ -102,8 +102,8 @@ def inertia_ellipsoid_semiaxes(moments: np.ndarray) -> np.ndarray:
     В отличие от `equivalent_ellipsoid`, это геометрический эллипсоид
     тензора (для любого положительно определённого I), а не модель
     однородного тела с той же массой. Это безразмерная форма в обратном
-    масштабе; метрический эллипсоид инерции в метрах с полуосями-радиусами
-    инерции даёт `metric_inertia_ellipsoid_semiaxes`.
+    масштабе; физический масштаб в метрах для той же индикатрисы даёт
+    `metric_inertia_ellipsoid_semiaxes`.
     """
     m = np.asarray(moments, float)
     if (m.shape != (3,) or not np.all(np.isfinite(m))
@@ -116,14 +116,20 @@ def metric_inertia_ellipsoid_semiaxes(
     moments: np.ndarray,
     mass: float,
 ) -> np.ndarray:
-    """Полуоси метрического эллипсоида инерции в метрах: sqrt(I_i / m).
+    """Полуоси метрического эллипсоида инерции (индикатрисы) в метрах.
 
-    Это эллипсоид r^T (I/m)^{-1} r = 1 с центром в ЦМ. В главных осях его
-    полуоси равны радиусам инерции k_i = sqrt(I_i/m); для абсолютного
-    тензора I (кг·м²) и массы m (кг) они имеют физический масштаб длины (м).
-    В отличие от `inertia_ellipsoid_semiaxes` (индикатриса x^T I x = 1 с
-    полуосями 1/sqrt(I_i)) и `equivalent_ellipsoid` (однородное тело с той
-    же массой и моментами), это метрика тела в пространстве координат.
+    Классический эллипсоид инерции задаётся метрикой I: x^T I x = const,
+    поэтому его полуоси пропорциональны I_i^{-1/2} (а не sqrt(I_i)):
+        a_i = k_g^2 / k_i,   k_i = sqrt(I_i / m),
+    где k_i — радиусы инерции, k_g = (k_1 k_2 k_3)^{1/3}. Общий масштаб
+    k_g^2 выбран из абсолютного тензора I (кг·м²) и массы m (кг): это
+    сохраняет объём двойственного эллипсоида радиусов инерции
+    r^T (I/m)^{-1} r = 1 и даёт полуоси в метрах. Уровень эквивалентно
+    равен r^T I r = (det I)^{2/3}/m.
+
+    В отличие от `equivalent_ellipsoid` (однородное тело с той же массой и
+    моментами), это геометрический образ тензора инерции. Требует
+    положительных моментов и массы.
     """
     m = np.asarray(moments, float)
     if (m.shape != (3,) or not np.all(np.isfinite(m))
@@ -132,4 +138,6 @@ def metric_inertia_ellipsoid_semiaxes(
     mass_value = float(mass)
     if not np.isfinite(mass_value) or mass_value <= 0.0:
         raise ValueError("mass must be positive and finite")
-    return np.sqrt(m / mass_value)
+    k = np.sqrt(m / mass_value)
+    k_g = float(np.prod(k) ** (1.0 / 3.0))
+    return k_g * k_g / k

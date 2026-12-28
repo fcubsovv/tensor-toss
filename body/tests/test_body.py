@@ -117,8 +117,13 @@ def test_tensor_algebra():
     assert np.allclose(radii_of_gyration(mass, box_I),
                        np.sqrt(box_I / mass))
     metric = metric_inertia_ellipsoid_semiaxes(box_I, mass)
-    assert np.allclose(metric, np.sqrt(box_I / mass))
-    assert np.allclose(metric, radii_of_gyration(mass, box_I))
+    k = radii_of_gyration(mass, box_I)
+    k_g = float(np.prod(k) ** (1.0 / 3.0))
+    assert np.allclose(metric, k_g ** 2 / k)
+    # Полуоси пропорциональны I_i^{-1/2}, а объём как у эллипсоида k_i.
+    scaled = metric * np.sqrt(box_I)
+    assert np.allclose(scaled, scaled[0])
+    assert np.isclose(np.prod(metric), np.prod(k))
     # Для однородного шара k = sqrt(2/5) R, а не R эквивалентного тела.
     sphere_I = (2.0 / 5.0) * 0.4 * 0.1 ** 2 * np.eye(3)
     assert np.allclose(
