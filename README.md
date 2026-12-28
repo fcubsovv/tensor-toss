@@ -77,6 +77,9 @@ flowchart LR
 | [FIRMWARE.md](docs/FIRMWARE.md) | ESP32: SPI/FIFO, задачи, пакеты, команды, WiFi, диагностика | собираешь/прошиваешь железо |
 | [HOST.md](docs/HOST.md) | host: CLI, GUI, фильтр Махони, автоцикл опытов, отчёты | принимаешь данные и снимаешь опыты |
 | [BODY.md](docs/BODY.md) | офлайн-ядро: модули, API, алгоритмы, сегментация, тесты | разбираешь CSV или меняешь физику |
+| [THROW_PHYSICS.md](docs/THROW_PHYSICS.md) | физика броска: окна свободного полёта, опоры, $v_0$, $I(t)$, бокс, геометрия | нужны точные определения и допущения |
+| [REPLAY.md](docs/REPLAY.md) | 3D-реплей: `.bin`/CSV, payload `vpv.replay.v1`, `throw_replay.py`, CLI `see.py` | запускаешь или меняешь визуализацию |
+| [SERIES_ANALYSIS.md](docs/SERIES_ANALYSIS.md) | анализ серий `throw_*.bin`: метрики, кривые, графики, отчёт `analysis/throw_series.py` | сравниваешь броски/серии |
 | [DATA.md](docs/DATA.md) | бинарный протокол, FIFO-кадры, CSV, JSON, файлы сессии | нужен формат байтов/файлов |
 | [EXPERIMENTS.md](docs/EXPERIMENTS.md) | BOM, питание, тела, протоколы съёмки, журнал, чек-лист | готовишь реальную сессию |
 
@@ -147,7 +150,7 @@ PYTHONPATH=host:. python3 -m tensor_toss --analyze-windows \
   --out-dir /tmp/throw2_analysis
 # открыть /tmp/throw2_analysis/viewer.html в браузере
 
-# авто-реплей без ручной разметки окон (опционально --passport JSON)
+# авто-реплей без ручной разметки окон (CSV или .bin; опционально --passport JSON)
 PYTHONPATH=host:. python3 -m tensor_toss --replay \
   measurements/reference/throw2.csv \
   --passport reports/A/passport/passport.json \
@@ -159,7 +162,7 @@ PYTHONPATH=host:. python3 -m tensor_toss --replay \
 S0/S1, ЦМ, главные оси, эллипсоид инерции и векторы $\omega$ и $L$.
 Числа лежат рядом в `passport.json`, сводка — в `report.md`.
 
-`--replay` сам находит окна свободного полёта, оценивает скользящую форму
+`--replay` принимает CSV или `.bin` и сам находит окна свободного полёта, оценивает скользящую форму
 $I(t)/\operatorname{tr}I$ (пропорциональный бокс постоянного объёма в
 фиксированных осях датчика B=S0; окно по умолчанию 0.2 с, настраивается
 `--inertia-window SECONDS`), восстанавливает траекторию ЦМ от последней
@@ -170,6 +173,24 @@ $I(t)/\operatorname{tr}I$ (пропорциональный бокс посто�
 покою) и на траектории бросков не влияют. `--passport` подставляет
 калибровку acc и геометрию датчиков; без него используется сырой acc и
 геометрия, оценённая по самим окнам.
+
+### 3D-реплей окна броска (Matplotlib, `see.py`)
+
+```bash
+# из корня репозитория, PYTHONPATH не нужен
+python3 see.py measurements/A/throw_001.bin \
+  --passport reports/A/passport/passport.json --window 0
+
+python3 see.py measurements/A/throw_001.bin \
+  --passport reports/A/passport/passport.json --list-windows
+python3 see.py measurements/A/throw_001.bin --still /tmp/throw0.png --frame 100
+```
+
+Показывает траекторию ЦМ, деформирующийся бокс, ориентацию, датчики,
+стрелку $v_0$ и боковые графики $|\omega|$, сторон бокса, главных моментов
+$I(t)$ и невязки; играет только точные окна свободного полёта. Подробности
+и ограничения — в [docs/REPLAY.md](docs/REPLAY.md), физика — в
+[docs/THROW_PHYSICS.md](docs/THROW_PHYSICS.md).
 
 ## Карта репозитория
 
@@ -204,7 +225,10 @@ body/                     офлайн-ядро (чистая физика, бе
   simulation/flight.py    синтетический свободный полёт
   tests/, examples/
 
-docs/                     эта документация
+modeling/visualization/throw_replay.py  визуализация payload реплея (Matplotlib)
+see.py                    CLI 3D-реплея: python3 see.py [файл] [опции]
+
+docs/                     эта документация (включая THROW_PHYSICS.md, REPLAY.md)
 measurements/             исходные измерения тела A и reference/throw2.csv
   A/                      throw_001.bin, throw_002.bin, два маятника
 reports/                  итоговые отчёты (A/passport/) и сессии GUI/импорта
@@ -217,7 +241,7 @@ personal_tech/            личный технический план (PDF + Te
 | Часть | Состояние | Проверка |
 |---|---|---|
 | Прошивка ESP32 | SPI/FIFO с защитой от порчи кадров/SENSORTIME, до 3 датчиков (2 штатно при отсутствии третьего), автоисключение отказавших, USB + WiFi UDP, команды, диагностика, локальная запись ~30 с в LittleFS с буфером 4 КБ и несколькими записями подряд | `pio run -e esp32dev` |
-| Host CLI/GUI | приём, CSV, live 3D-вид, калибровки (с предупреждением о сырой норме ускорения), автоцикл `Calibrate static` / `Throw` / `Pendulum` на активных датчиках (в т.ч. двух), отбрасывание замолчавшего датчика, локальные отчёты, CLI-режим `--flash-record` по WiFi/USB (запись в LittleFS без потока данных через WiFi, Ctrl-C — стоп), несколько записей за сессию ESP32, CLI `--flash-list`/`--flash-get`/`--flash-remove`/`--import`, офлайн-паспорт по окнам и авто-реплей `--replay` с траекторией, скользящим боксом и интерактивным 3D HTML | `host/tests/test_host.py` |
+| Host CLI/GUI | приём, CSV, live 3D-вид, калибровки (с предупреждением о сырой норме ускорения), автоцикл `Calibrate static` / `Throw` / `Pendulum` на активных датчиках (в т.ч. двух), отбрасывание замолчавшего датчика, локальные отчёты, CLI-режим `--flash-record` по WiFi/USB (запись в LittleFS без потока данных через WiFi, Ctrl-C — стоп), несколько записей за сессию ESP32, CLI `--flash-list`/`--flash-get`/`--flash-remove`/`--import`, офлайн-паспорт по окнам и авто-реплей `--replay` (CSV/.bin) с траекторией, скользящим боксом и интерактивным 3D HTML; Matplotlib-реплей `see.py` с сырым `inertia` по кадрам | `host/tests/test_host.py`, `modeling/tests/test_throw_visualization.py` |
 | Офлайн-ядро | форма `I`, ЦМ, `p_i`, `C_i` на 2–3 (и даже 1) датчиках, автопоиск окон, скользящая форма/бокс, траектория ЦМ, маятник, трифиляр, крутильный эталон, совместный масштаб, сегментация, кампания с общими датчиками, отчёт | `body/tests/test_body.py` |
 | Синтетика | полный GUI-сценарий и физические тесты на синтетических полётах | оба теста + `demo.py` |
 

@@ -1,5 +1,12 @@
 # `modeling/` — Complete Zero-to-Hero Guide
 
+> **New recommended replay path (visualization only).** For `.bin`/`.csv` throw
+> replays, use `python3 see.py ...` and `modeling/visualization/throw_replay.py`
+> (payload-driven Matplotlib replay); see [`docs/REPLAY.md`](../docs/REPLAY.md)
+> and the physics in [`docs/THROW_PHYSICS.md`](../docs/THROW_PHYSICS.md).
+> The physics/estimation/simulation modules in this guide remain for research
+> and backward compatibility and are not used by `see.py`.
+
 Everything you need to **understand, use, debug, modify, and recreate** this two-sensor rigid & morphing inertia modeling pipeline from scratch—including every physical law, every mathematical derivation, every file in the package, every output file generated, and every real-world gotcha.
 
 ---
@@ -114,7 +121,7 @@ Every module obeys these strict rules so equations never fight each other:
 
 ## 4. Every File in `modeling/` & Why It Exists
 
-Total: **33 files** (31 Python modules + `requirements.txt` + this `README.md`).
+Total: **37 files** (35 Python modules + `requirements.txt` + this `README.md`).
 
 ### Package Root
 - `modeling/__init__.py` — Re-exports all public dataclasses so callers can import cleanly from `modeling`.
@@ -154,6 +161,7 @@ Total: **33 files** (31 Python modules + `requirements.txt` + this `README.md`).
 - `visualization/scene_builder.py` — Packages vertices, faces, axes, sensor markers, signals, and launch `v0` metadata into a backend-agnostic `FlightScene` (single throw or `throw_index` from a campaign) or `CampaignScene` (all throws' arcs overlaid).
 - `visualization/playback_mpl.py` — Optional `matplotlib` renderer producing synchronized 3D morphing box + $\omega$/$\|a_0\|$/residual/box-size plots (`render_morph_animation`, saves `.gif` or `.mp4`) and multi-arc 3D overlay PNGs (`render_campaign_overlay`).
 - `visualization/viewer_3d.py` — Interactive `matplotlib` viewer that **updates existing mesh vertices in-place** (fast scrubbing without recreating 3D artists), with both a Frame slider and (for campaigns) a Throw slider plus a live `v0` arrow.
+- `visualization/throw_replay.py` — Pure payload visualization for the host replay (`vpv.replay.v1`): `build_replay_scene`, `render_throw_replay`, `save_throw_still`; no physics/host imports. Tested by `tests/test_throw_visualization.py`.
 
 ### `reporting/` — Reproducible Tables & Export Files
 - `reporting/__init__.py` — Exports report builders and exporters.
@@ -164,6 +172,7 @@ Total: **33 files** (31 Python modules + `requirements.txt` + this `README.md`).
 - `examples/run_throw_example.py` — Ready-to-run CLI script implementing the full single-throw pipeline on `throw_2.csv`.
 - `tests/test_modeling.py` — Synthetic tests: (a) 2-sensor CSV loading & arbitrary subset IDs, (b) constant-$I$ + $C_1$ + $r_{01}$ recovery & no fake morphing on rigid flight, (c) smooth/step morphing recovery + regularization ablation, (d) triangle-inequality fallback projection.
 - `tests/test_multi_throw.py` — Synthetic tests: (a) 3-throw CSV recovery of $v_0$ and $t_{\text{impact}}$, (b) degraded/clipped/short/unanchored warnings without crashing, (c) common-origin alignment, JSON/CSV/MD bundle export, and campaign/`throw_index` scene assembly.
+- `tests/test_throw_visualization.py` — Pure replay-payload contract tests: scene assembly, sensor placement $C_i^\top$, box scale, `inertia`/invalid-mask fallback, PNG/GIF rendering without display.
 
 ---
 

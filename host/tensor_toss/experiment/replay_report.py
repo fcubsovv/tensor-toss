@@ -27,6 +27,7 @@ from body import (
     load_host_csv,
     prepare_motion,
     track_flight_inertia,
+    track_flight_inertia_smooth,
     track_inertia_shape,
     trajectory_window,
 )
@@ -35,6 +36,7 @@ from body.identification.tracking import (
     DEFAULT_PRIOR_WEIGHT,
     DEFAULT_WINDOW_S,
 )
+from body.identification.tracking_smooth import DEFAULT_DEVIATION_WEIGHT
 
 from ..ui.throw_viewer import render_html
 from .window_report import MAX_REPLAY_FRAMES, body_report_payload
@@ -47,11 +49,13 @@ REPLAY_QUAT_DECIMALS = 6
 REPLAY_OMEGA_DECIMALS = 4
 REPLAY_SIDE_DECIMALS = 4
 REPLAY_RATIO_DECIMALS = 4
+REPLAY_INERTIA_DECIMALS = 6
 # Фоновая дорожка всей записи: ~40 Гц достаточно для плавной анимации
 # промежутков между точными окнами и не раздувает самодостаточный HTML.
 TIMELINE_FPS = 40.0
 MAX_TIMELINE_FRAMES = 1200
 TIMELINE_TRACK_RATE_HZ = 100.0
+INERTIA_METHODS = ("sliding", "smooth")
 
 
 def _load_passport(path: str | Path | None) -> dict[str, Any] | None:
@@ -112,10 +116,12 @@ def _load_passport(path: str | Path | None) -> dict[str, Any] | None:
     mass = data.get("mass_kg")
     box = data.get("equivalent_box_m") or {}
     box_scale = DEFAULT_BOX_MEAN_M
+    box_scale_applied = False
     try:
         dims = [float(box[k]) for k in ("a", "b", "c")]
         if all(math.isfinite(x) and x > 0.0 for x in dims):
             box_scale = float(np.cbrt(np.prod(dims)))
+            box_scale_applied = True
     except (KeyError, TypeError, ValueError):
         pass
 
@@ -132,7 +138,30 @@ def _load_passport(path: str | Path | None) -> dict[str, Any] | None:
         "positions": positions,
         "cm": cm,
         "box_scale_m": box_scale,
+        "box_scale_applied": box_scale_applied,
     }
+
+
+def _load_source_flight(path: Path):
+    """Загрузить Flight из CSV или напрямую декодировать .bin (как live)."""
+    suffix = path.suffix.lower()
+    if suffix == ".csv":
+        return load_host_csv(str(path)), "csv"
+    if suffix == ".bin":
+        from ..device.offline import iter_recording
+        from .controller import CaptureBuffer
+
+        capture = CaptureBuffer()
+        for event in iter_recording(path):
+            if event[0] != "batch":
+                continue
+            _, sid, samples = event
+            for t_us, sample in samples:
+                capture.add(sid, t_us, sample.acc, sample.gyro)
+        return capture.flight(), "bin"
+    raise ValueError(
+        f"unsupported replay source {path.name!r}: expected .csv or .bin"
+    )
 
 
 def _apply_passport(
@@ -203,6 +232,12 @@ def _replay_frames(calibrated_flight, motion, body, gyro_bias, traj, track) -> d
     ):
         raise ValueError("trajectory and inertia track are not aligned")
     # Обе выборки построены по одним границам окна; страхуемся от допусков.
+    track_inertia = track.inertia
+    if track_inertia is None:
+        track_inertia = np.tile(np.eye(3) / 3.0, (len(track.t), 1, 1))
+        track_valid = np.zeros(len(track.t), dtype=bool)
+    else:
+        track_valid = track.valid
     if not np.allclose(track.t - track.t[0], traj.t, atol=5e-4):
         order = np.searchsorted(track.t, t_abs)
         order = np.clip(order, 0, len(track.t) - 1)
@@ -210,11 +245,15 @@ def _replay_frames(calibrated_flight, motion, body, gyro_bias, traj, track) -> d
         sides = track.box_sides[order]
         ratios = track.ratios[order]
         residuals = track.residual[order]
+        inertias = track_inertia[order]
+        inertia_valid = track_valid[order]
     else:
         axes = track.axes
         sides = track.box_sides
         ratios = track.ratios
         residuals = track.residual
+        inertias = track_inertia
+        inertia_valid = track_valid
 
     orientation = traj.orientation
     body_quat = Rotation.from_matrix(orientation).as_quat()[:, [3, 0, 1, 2]]
@@ -244,6 +283,14 @@ def _replay_frames(calibrated_flight, motion, body, gyro_bias, traj, track) -> d
         ],
         "box_sides": _round_list(sides[keep], REPLAY_SIDE_DECIMALS),
         "ratios": _round_list(ratios[keep], REPLAY_RATIO_DECIMALS),
+        "inertia": [
+            [
+                [round(float(x), REPLAY_INERTIA_DECIMALS) for x in row]
+                for row in matrix
+            ]
+            for matrix in inertias[keep]
+        ],
+        "inertia_valid": [bool(x) for x in inertia_valid[keep]],
         "residual": [round(float(x), REPLAY_RATIO_DECIMALS)
                      for x in residuals[keep]],
     }
@@ -785,16 +832,32 @@ def build_replay_report(
     detect_config: DetectConfig | None = None,
     track_window_s: float = DEFAULT_WINDOW_S,
     prior_weight: float = DEFAULT_PRIOR_WEIGHT,
+    inertia_method: str = "sliding",
+    smooth_knot_s: float = 0.10,
+    smooth_prior_weight: float = DEFAULT_DEVIATION_WEIGHT,
 ) -> tuple[dict, dict]:
-    """Авторазбор CSV и подготовка отчёта + кадров 3D-реплея."""
+    """Авторазбор CSV/.bin и подготовка отчёта + кадров 3D-реплея."""
+    if inertia_method not in INERTIA_METHODS:
+        raise ValueError("inertia_method must be 'sliding' or 'smooth'")
     if not math.isfinite(track_window_s) or track_window_s <= 0.0:
         raise ValueError("track_window_s must be positive and finite")
     if not math.isfinite(prior_weight) or prior_weight < 0.0:
         raise ValueError("prior_weight must be finite and non-negative")
-    csv_path = Path(csv_path)
-    digest = hashlib.sha256(csv_path.read_bytes()).hexdigest()
+    if not math.isfinite(smooth_knot_s) or smooth_knot_s <= 0.0:
+        raise ValueError("smooth_knot_s must be positive and finite")
+    if not math.isfinite(smooth_prior_weight) or smooth_prior_weight < 0.0:
+        raise ValueError(
+            "smooth_prior_weight must be finite and non-negative",
+        )
+    source_path = Path(csv_path)
+    raw_flight, source_kind = _load_source_flight(source_path)
+    digest = hashlib.sha256(source_path.read_bytes()).hexdigest()
     profile = _load_passport(passport_path)
-    raw_flight = load_host_csv(str(csv_path))
+    box_scale_source = (
+        "passport"
+        if profile is not None and profile["box_scale_applied"]
+        else "default"
+    )
     sensor_ids = raw_flight.sensor_ids or tuple(range(raw_flight.n_sensors))
     calibrated_flight, rotations = _apply_passport(raw_flight, profile)
 
@@ -826,13 +889,22 @@ def build_replay_report(
         window_flight = calibrated_flight.between(
             detected_window.start_s, detected_window.end_s,
         )
-        track = track_flight_inertia(
-            window_flight,
-            body,
-            gyro_bias,
-            window_s=track_window_s,
-            prior_weight=prior_weight,
-        )
+        if inertia_method == "smooth":
+            track = track_flight_inertia_smooth(
+                window_flight,
+                body,
+                gyro_bias,
+                knot_spacing_s=smooth_knot_s,
+                deviation_weight=smooth_prior_weight,
+            )
+        else:
+            track = track_flight_inertia(
+                window_flight,
+                body,
+                gyro_bias,
+                window_s=track_window_s,
+                prior_weight=prior_weight,
+            )
         traj = trajectory_window(
             motion,
             start_s=detected_window.start_s,
@@ -856,7 +928,7 @@ def build_replay_report(
             notes.append(anchor_note)
         median_sides = np.median(track.box_sides, axis=0)
         median_ratios = np.median(track.ratios, axis=0)
-        windows.append({
+        window_entry = {
             "index": index,
             "label": label,
             "start_s": float(detected_window.start_s),
@@ -882,7 +954,10 @@ def build_replay_report(
             ),
             "box_sides_median": [float(x) for x in median_sides],
             "moment_ratios_median": [float(x) for x in median_ratios],
-        })
+        }
+        if inertia_method == "smooth":
+            window_entry["shape_change"] = dict(track.diagnostics)
+        windows.append(window_entry)
         replay_windows.append(frames)
         window_velocities.append({
             "start": [float(x) for x in traj.velocity[0]],
@@ -916,6 +991,19 @@ def build_replay_report(
             ),
         }
 
+    if inertia_method == "smooth":
+        inertia_limitation = (
+            "Форма I(t) в окне оценена совместно по всему окну кубическим "
+            "B-сплайном отклонений от опорного тензора (метод smooth) при "
+            "постоянном мировом моменте L0 и приоре амплитуды отклонения "
+            f"{smooth_prior_weight:g}; это стабилизатор, а не жёсткая "
+            "постоянная форма; вне окон фон остаётся скользящим."
+        )
+    else:
+        inertia_limitation = (
+            "Скользящая форма окна регуляризована к общему тензору; окна "
+            "вне фита показаны, но не влияют на общий фит."
+        )
     limitations = [
         "Свободный полёт даёт только форму I/tr(I): пропорциональный бокс "
         "ориентирован по фиксированным осям B (S0), строится по диагонали "
@@ -926,8 +1014,7 @@ def build_replay_report(
         "неизвестна и траектория условна.",
         "Ориентация привязана к гравитации в точке старта; yaw не привязан "
         "к внешним осям/магнитометру.",
-        "Скользящая форма окна регуляризована к общему тензору; окна вне "
-        "фита показаны, но не влияют на общий фит.",
+        inertia_limitation,
         "Вне найденных окон полёта анимация показывает приближённую позу "
         "тела и бокса (гироскоп + интегрирование акселерометра с привязкой "
         "к границам окон и удержанием в покое); траектории бросков в окнах "
@@ -937,14 +1024,16 @@ def build_replay_report(
     if profile is not None and profile.get("name"):
         title = f"{profile['name']} · 3D-реплей бросков"
     else:
-        title = f"3D-реплей бросков · {csv_path.name}"
+        title = f"3D-реплей бросков · {source_path.name}"
 
     report: dict[str, Any] = {
         "schema": SCHEMA,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "title": title,
         "source": {
-            "csv": csv_path.name,
+            "csv": source_path.name,
+            "name": source_path.name,
+            "kind": source_kind,
             "sha256": digest,
             "sensor_ids": [int(sid) for sid in sensor_ids],
             "sample_rate_hz": 1.0 / dt if dt > 0.0 else None,
@@ -955,6 +1044,7 @@ def build_replay_report(
         },
         "processing": {
             "body_frame": "оси и начало первого активного датчика (S0 = B)",
+            "box_scale_source": box_scale_source,
             "rest_windows_s": [
                 [float(a), float(b)] for a, b in detected.rest_windows_s
             ],
@@ -970,8 +1060,16 @@ def build_replay_report(
             "geometry_source": geometry_source,
             "detection": detected.diagnostics,
             "inertia_tracking": {
+                "method": inertia_method,
                 "window_s": float(track_window_s),
                 "prior_weight": float(prior_weight),
+                **(
+                    {
+                        "knot_spacing_s": float(smooth_knot_s),
+                        "deviation_weight": float(smooth_prior_weight),
+                    }
+                    if inertia_method == "smooth" else {}
+                ),
             },
         },
         "fit": {
@@ -1001,11 +1099,20 @@ def build_replay_report(
         "report": report,
         "replay": {
             "mode": "auto",
+            "inertia_method": inertia_method,
+            **(
+                {
+                    "smooth_knot_s": float(smooth_knot_s),
+                    "smooth_prior_weight": float(smooth_prior_weight),
+                }
+                if inertia_method == "smooth" else {}
+            ),
             "max_frames": MAX_REPLAY_FRAMES,
             "box_scale_m": (
                 profile["box_scale_m"] if profile is not None
                 else DEFAULT_BOX_MEAN_M
             ),
+            "box_scale_source": box_scale_source,
             "windows": replay_windows,
             "timeline": timeline,
         },
@@ -1025,6 +1132,20 @@ def format_replay_report_markdown(report: dict) -> str:
     body = fit["body"]
     diag = fit["diagnostics"]
     cal = processing["acc_calibration"]
+    tracking = processing["inertia_tracking"]
+    method = tracking.get("method", "sliding")
+    if method == "smooth":
+        tracking_line = (
+            f"- форма I(t): метод smooth, шаг узлов сплайна "
+            f"{tracking.get('knot_spacing_s', 0.10):.3f} с, приор отклонения "
+            f"от опоры "
+            f"{tracking.get('deviation_weight', DEFAULT_DEVIATION_WEIGHT):g}"
+        )
+    else:
+        tracking_line = (
+            f"- окно скользящей формы I(t): {tracking['window_s']:.3f} с "
+            f"(регуляризация {tracking['prior_weight']:g}; метод sliding)"
+        )
     lines = [
         f"# {report['title']}",
         "",
@@ -1038,9 +1159,7 @@ def format_replay_report_markdown(report: dict) -> str:
             if cal["applied"] else str(cal["note"])
         ),
         f"- геометрия датчиков: {processing['geometry_source']}",
-        f"- окно скользящей формы I(t): "
-        f"{processing['inertia_tracking']['window_s']:.3f} с "
-        f"(регуляризация {processing['inertia_tracking']['prior_weight']:g})",
+        tracking_line,
         f"- автопоиск: найдено окон {len(report['windows'])}, "
         f"в фите {len(fit['included_labels'])}; "
         f"detector={processing['detection'].get('detector')}",
@@ -1114,13 +1233,31 @@ def write_replay_report(
     passport_path: str | Path | None = None,
     track_window_s: float = DEFAULT_WINDOW_S,
     prior_weight: float = DEFAULT_PRIOR_WEIGHT,
+    inertia_method: str = "sliding",
+    smooth_knot_s: float = 0.10,
+    smooth_prior_weight: float = DEFAULT_DEVIATION_WEIGHT,
 ) -> tuple[dict, dict[str, Path]]:
     """Построить автореплей и сохранить `replay.json`, `report.md`, `viewer.html`."""
+    if inertia_method not in INERTIA_METHODS:
+        raise ValueError("inertia_method must be 'sliding' or 'smooth'")
+    if not math.isfinite(track_window_s) or track_window_s <= 0.0:
+        raise ValueError("track_window_s must be positive and finite")
+    if not math.isfinite(prior_weight) or prior_weight < 0.0:
+        raise ValueError("prior_weight must be finite and non-negative")
+    if not math.isfinite(smooth_knot_s) or smooth_knot_s <= 0.0:
+        raise ValueError("smooth_knot_s must be positive and finite")
+    if not math.isfinite(smooth_prior_weight) or smooth_prior_weight < 0.0:
+        raise ValueError(
+            "smooth_prior_weight must be finite and non-negative",
+        )
     report, payload = build_replay_report(
         csv_path,
         passport_path=passport_path,
         track_window_s=track_window_s,
         prior_weight=prior_weight,
+        inertia_method=inertia_method,
+        smooth_knot_s=smooth_knot_s,
+        smooth_prior_weight=smooth_prior_weight,
     )
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)

@@ -10,6 +10,10 @@ import time
 from pathlib import Path
 
 from body.identification.tracking import DEFAULT_WINDOW_S
+from body.identification.tracking_smooth import (
+    DEFAULT_DEVIATION_WEIGHT,
+    DEFAULT_KNOT_SPACING_S,
+)
 
 from .config import (
     DEFAULT_BODY_ID,
@@ -80,14 +84,30 @@ def build_parser() -> argparse.ArgumentParser:
                    help="window/rest configuration for --analyze-windows")
     p.add_argument("--out-dir", metavar="DIR",
                    help="output directory for --analyze-windows/--replay")
-    p.add_argument("--replay", metavar="CSV",
-                   help="auto-detect flights in CSV and build JSON/MD/HTML replay")
+    p.add_argument("--replay", metavar="CSV|BIN",
+                   help="auto-detect flights in CSV or .bin recording and "
+                        "build JSON/MD/HTML replay")
     p.add_argument("--passport", metavar="JSON",
                    help="optional body passport for --replay (acc calibration, geometry)")
     p.add_argument(
         "--inertia-window", type=float, metavar="SECONDS",
         help="sliding inertia-shape approximation window for --replay "
              f"(default: {DEFAULT_WINDOW_S:g} s)",
+    )
+    p.add_argument(
+        "--inertia-method", choices=("sliding", "smooth"),
+        help="inertia I(t) estimator for --replay (default: sliding)",
+    )
+    p.add_argument(
+        "--smooth-knot-s", type=float, metavar="SECONDS",
+        help="spline knot spacing for --inertia-method smooth in --replay "
+             f"(default: {DEFAULT_KNOT_SPACING_S:g} s)",
+    )
+    p.add_argument(
+        "--smooth-prior-weight", type=float, metavar="W",
+        help="deviation prior weight around reference for "
+             "--inertia-method smooth in --replay "
+             f"(default: {DEFAULT_DEVIATION_WEIGHT:g})",
     )
     return p
 
@@ -416,6 +436,19 @@ def _run_replay(args) -> int:
                 DEFAULT_WINDOW_S if args.inertia_window is None
                 else args.inertia_window
             ),
+            inertia_method=(
+                "sliding" if args.inertia_method is None
+                else args.inertia_method
+            ),
+            smooth_knot_s=(
+                DEFAULT_KNOT_SPACING_S if args.smooth_knot_s is None
+                else args.smooth_knot_s
+            ),
+            smooth_prior_weight=(
+                DEFAULT_DEVIATION_WEIGHT
+                if args.smooth_prior_weight is None
+                else args.smooth_prior_weight
+            ),
         )
     except (OSError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
@@ -452,6 +485,21 @@ def _validate_args(args) -> str | None:
         not math.isfinite(args.inertia_window) or args.inertia_window <= 0.0
     ):
         return "--inertia-window must be positive and finite"
+    if args.inertia_method is not None and not args.replay:
+        return "--inertia-method requires --replay"
+    if args.smooth_knot_s is not None and not args.replay:
+        return "--smooth-knot-s requires --replay"
+    if args.smooth_knot_s is not None and (
+        not math.isfinite(args.smooth_knot_s) or args.smooth_knot_s <= 0.0
+    ):
+        return "--smooth-knot-s must be positive and finite"
+    if args.smooth_prior_weight is not None and not args.replay:
+        return "--smooth-prior-weight requires --replay"
+    if args.smooth_prior_weight is not None and (
+        not math.isfinite(args.smooth_prior_weight)
+        or args.smooth_prior_weight < 0.0
+    ):
+        return "--smooth-prior-weight must be finite and non-negative"
     if args.windows_config and not args.analyze_windows:
         return "--windows-config requires --analyze-windows"
     if args.out_dir and not (args.analyze_windows or args.replay):

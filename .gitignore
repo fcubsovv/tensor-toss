@@ -22,4 +22,6 @@ reports/*/20*/
 *.fdb_latexmk
 *.synctex.gz
 
+
+opencode.jsonc
 compile_commands.json

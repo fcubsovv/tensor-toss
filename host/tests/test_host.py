@@ -28,6 +28,7 @@ from tensor_toss.experiment import Experiment, ExperimentConfig
 from tensor_toss.experiment.importer import import_recording
 from tensor_toss.experiment.replay_report import (
     build_replay_report,
+    format_replay_report_markdown,
     write_replay_report,
 )
 from tensor_toss.experiment.window_report import (
@@ -286,6 +287,58 @@ def _make_recording(n_packets: int = 5) -> bytes:
     chunks.append(_packet_bytes(
         protocol.PKT_STOP, protocol.SENSOR_NONE, seq,
         n_packets * 20_000, n_packets * 20_000, 0, stop_payload,
+    ))
+    return b"".join(chunks)
+
+
+def _recording_from_flight(
+    flight: Flight,
+    *,
+    samples_per_packet: int = 16,
+) -> bytes:
+    """Упаковать Flight (800 Гц, S0/S1) в валидный START/DATA/STOP .bin."""
+    fs = 800.0
+    dt_us = 1e6 / fs
+    acc_scale = 9.80665 / 2048.0
+    gyr_scale = (np.pi / 180.0) / 16.4
+    start_payload = struct.pack(
+        protocol.START_FMT, 2, 0x0B, 0x0C, 0x00, 0x02, 0x02, 0, 0b11,
+        2048.0, 16.4, 800.0, 0, 0, 0,
+    )
+    chunks = [_packet_bytes(
+        protocol.PKT_START, protocol.SENSOR_NONE, 0, 0, 0, 0, start_payload,
+    )]
+    seq = 1
+    n = len(flight.t)
+    n_chunks = (n + samples_per_packet - 1) // samples_per_packet
+    raw_base = {0: 50_000, 1: 70_000}
+    for chunk in range(n_chunks):
+        anchor = 1_000_000 + int(round(
+            (chunk * samples_per_packet + samples_per_packet - 1) * dt_us,
+        ))
+        for row, sid in enumerate((0, 1)):
+            payload = bytearray()
+            for j in range(samples_per_packet):
+                idx = min(chunk * samples_per_packet + j, n - 1)
+                g = flight.gyro[row, idx] / gyr_scale
+                a = flight.acc[row, idx] / acc_scale
+                payload += struct.pack(
+                    "<B6h", 0x8C,
+                    *[int(round(float(x))) for x in (
+                        g[0], g[1], g[2], a[0], a[1], a[2],
+                    )],
+                )
+            sensor_time = (raw_base[sid] + chunk * 512) & 0xFFFFFF
+            chunks.append(_packet_bytes(
+                protocol.PKT_DATA, sid, seq, anchor, anchor + 100,
+                sensor_time, bytes(payload),
+            ))
+            seq += 1
+    duration_us = int(round(n * dt_us))
+    stop_payload = struct.pack(protocol.STOP_FMT, seq, 0, duration_us)
+    chunks.append(_packet_bytes(
+        protocol.PKT_STOP, protocol.SENSOR_NONE, seq,
+        duration_us, duration_us, 0, stop_payload,
     ))
     return b"".join(chunks)
 
@@ -1102,9 +1155,13 @@ def test_replay_report_export():
         report, payload = build_replay_report(csv_path)
         assert report["schema"] == "vpv.replay.v1"
         assert report["title"] == "3D-реплей бросков · capture.csv"
+        assert report["source"]["csv"] == "capture.csv"
+        assert report["source"]["name"] == "capture.csv"
+        assert report["source"]["kind"] == "csv"
         assert report["fit"]["included_labels"] == ["Бросок 1", "Бросок 2"]
         assert report["fit"]["shape_valid"] is True
         assert report["processing"]["geometry_source"] == "fit_from_windows"
+        assert report["processing"]["box_scale_source"] == "default"
         assert report["processing"]["acc_calibration"]["applied"] is False
         got = np.array(report["fit"]["body"]["principal_moments_trace1"])
         assert np.max(np.abs(got - true_norm)) < 0.01, (got, true_norm)
@@ -1123,6 +1180,7 @@ def test_replay_report_export():
 
         assert payload["replay"]["mode"] == "auto"
         assert payload["replay"]["box_scale_m"] == 0.12
+        assert payload["replay"]["box_scale_source"] == "default"
         assert report["processing"]["inertia_tracking"]["window_s"] == 0.2
         frames = payload["replay"]["windows"]
         assert len(frames) == 2
@@ -1132,6 +1190,18 @@ def test_replay_report_export():
             for key in ("q", "omega", "position", "box_q",
                         "box_sides", "ratios", "residual"):
                 assert len(frame[key]) == n
+            inertia = np.asarray(frame["inertia"], float)
+            assert inertia.shape == (n, 3, 3)
+            assert np.all(np.isfinite(inertia))
+            assert np.allclose(
+                inertia, np.swapaxes(inertia, 1, 2), atol=2e-6,
+            )
+            assert np.allclose(
+                np.trace(inertia, axis1=1, axis2=2), 1.0, atol=2e-5,
+            )
+            assert len(frame["inertia_valid"]) == n
+            assert all(isinstance(x, bool) for x in frame["inertia_valid"])
+            assert any(frame["inertia_valid"])
             assert frame["t"][0] == 0.0
             assert all(b > a for a, b in zip(frame["t"], frame["t"][1:]))
             q = np.asarray(frame["q"], float)
@@ -1248,6 +1318,7 @@ def test_replay_report_export():
         )
         assert report3["title"] == "Test <body> · 3D-реплей бросков"
         assert report3["processing"]["geometry_source"] == "passport"
+        assert report3["processing"]["box_scale_source"] == "passport"
         cal = report3["processing"]["acc_calibration"]
         assert cal["applied"] is True and cal["source"] == "passport.json"
         assert cal["scale_s"] == [1.0, 1.0]
@@ -1257,6 +1328,7 @@ def test_replay_report_export():
             payload3["replay"]["box_scale_m"],
             np.cbrt(0.20 * 0.12 * 0.08),
         )
+        assert payload3["replay"]["box_scale_source"] == "passport"
         assert len(payload3["replay"]["windows"]) == 2
 
         cli_out = root / "cli"
@@ -1305,6 +1377,272 @@ def test_replay_report_export():
             raise AssertionError("invalid passport schema must fail")
 
 
+def test_replay_report_bin_source():
+    flight, I_true, rotations, p_true, cm_true = _synthetic_replay_flight()
+    true_norm = np.linalg.eigvalsh(I_true) / np.trace(I_true)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        bin_path = root / "capture.bin"
+        bin_path.write_bytes(_recording_from_flight(flight))
+        report, payload = build_replay_report(bin_path)
+        assert report["source"]["csv"] == "capture.bin"
+        assert report["source"]["name"] == "capture.bin"
+        assert report["source"]["kind"] == "bin"
+        assert report["title"] == "3D-реплей бросков · capture.bin"
+        assert report["source"]["sensor_ids"] == [0, 1]
+        assert report["source"]["samples"] > 0
+        assert abs(report["source"]["sample_rate_hz"] - 800.0) < 1.0
+        assert abs(
+            report["source"]["duration_s"] - float(flight.t[-1]),
+        ) < 0.03
+        assert report["fit"]["included_labels"] == ["Бросок 1", "Бросок 2"]
+        assert report["processing"]["box_scale_source"] == "default"
+        assert payload["replay"]["box_scale_source"] == "default"
+        got = np.array(report["fit"]["body"]["principal_moments_trace1"])
+        assert np.max(np.abs(got - true_norm)) < 0.01, (got, true_norm)
+        frames = payload["replay"]["windows"]
+        assert len(frames) == 2
+        for frame in frames:
+            n = len(frame["t"])
+            inertia = np.asarray(frame["inertia"], float)
+            assert inertia.shape == (n, 3, 3)
+            assert np.all(np.isfinite(inertia))
+            assert np.allclose(
+                inertia, np.swapaxes(inertia, 1, 2), atol=2e-6,
+            )
+            assert np.allclose(
+                np.trace(inertia, axis1=1, axis2=2), 1.0, atol=2e-5,
+            )
+            assert len(frame["inertia_valid"]) == n
+            assert any(frame["inertia_valid"])
+
+        try:
+            build_replay_report(root / "capture.txt")
+        except ValueError as exc:
+            assert ".csv" in str(exc) and ".bin" in str(exc)
+        else:
+            raise AssertionError("unknown replay suffix must fail")
+
+
+def test_replay_report_passport_without_box_and_visualization():
+    flight, I_true, rotations, p_true, cm_true = _synthetic_replay_flight()
+    rows = []
+    for k in range(len(flight.t)):
+        for sid in range(flight.n_sensors):
+            rows.append((
+                flight.t[k] * 1e6, sid,
+                tuple(flight.acc[sid, k]), tuple(flight.gyro[sid, k]),
+            ))
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        csv_path = root / "capture.csv"
+        write_host_csv(str(csv_path), rows)
+
+        # Passport without equivalent_box_m: geometry/calibration apply, but
+        # the box scale source stays "default" and the scale stays 0.12 m.
+        passport = root / "passport_no_box.json"
+        passport.write_text(json.dumps({
+            "schema": "vpv.body_passport.v1",
+            "body_id": "T",
+            "name": "No box",
+            "mass_kg": 0.35,
+            "cm_in_A_m": cm_true.tolist(),
+            "sensor_mounting": {
+                "rotations_A_to_sensor": rotations.tolist(),
+                "positions_m_in_A": p_true.tolist(),
+            },
+        }), encoding="utf-8")
+        report, payload = build_replay_report(
+            csv_path, passport_path=passport,
+        )
+        assert report["processing"]["geometry_source"] == "passport"
+        assert report["processing"]["box_scale_source"] == "default"
+        assert payload["replay"]["box_scale_source"] == "default"
+        assert payload["replay"]["box_scale_m"] == 0.12
+        assert len(payload["replay"]["windows"]) == 2
+
+        # Integration: the host payload is accepted by the pure visualization
+        # scene builder with expected sensors/frames/box scale.
+        from modeling.visualization.throw_replay import build_replay_scene
+        scene = build_replay_scene(payload)
+        assert scene.window_index == 0
+        assert scene.n_frames == len(payload["replay"]["windows"][0]["t"])
+        assert [pose.sensor_id for pose in scene.sensor_poses] == [0, 1]
+        assert scene.sensor_positions_world_m.shape == (scene.n_frames, 2, 3)
+        assert scene.sensor_rotations_world.shape == (scene.n_frames, 2, 3, 3)
+        assert scene.box_scale_m == 0.12
+        assert scene.box_scale_source == "default"
+        assert scene.inertia_body is not None
+        assert scene.inertia_valid.shape == (scene.n_frames,)
+        expected_offsets = (
+            np.asarray(p_true, float) - np.asarray(cm_true, float)
+        )
+        for row, pose in enumerate(scene.sensor_poses):
+            assert np.allclose(pose.offset_body_m, expected_offsets[row], atol=1e-6)
+
+        # Empty/corrupt .bin files fail cleanly with ValueError.
+        for name, data in (
+            ("empty.bin", b""),
+            ("corrupt.bin", b"not a packet\r\n"),
+        ):
+            bad_bin = root / name
+            bad_bin.write_bytes(data)
+            try:
+                build_replay_report(bad_bin)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"{name} must fail with ValueError")
+
+
+def test_replay_report_smooth_inertia():
+    flight, I_true, rotations, p_true, cm_true = _synthetic_replay_flight()
+    rows = []
+    for k in range(len(flight.t)):
+        for sid in range(flight.n_sensors):
+            rows.append((
+                flight.t[k] * 1e6, sid,
+                tuple(flight.acc[sid, k]), tuple(flight.gyro[sid, k]),
+            ))
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        csv_path = root / "capture.csv"
+        write_host_csv(str(csv_path), rows)
+
+        report, payload = build_replay_report(
+            csv_path, inertia_method="smooth", smooth_knot_s=0.08,
+            smooth_prior_weight=0.03,
+        )
+        tracking = report["processing"]["inertia_tracking"]
+        assert tracking["method"] == "smooth"
+        assert tracking["knot_spacing_s"] == 0.08
+        assert tracking["deviation_weight"] == 0.03
+        assert payload["replay"]["inertia_method"] == "smooth"
+        assert payload["replay"]["smooth_knot_s"] == 0.08
+        assert payload["replay"]["smooth_prior_weight"] == 0.03
+        assert len(report["windows"]) == 2
+        for window in report["windows"]:
+            assert "shape_change" in window
+            shape = window["shape_change"]
+            for key in (
+                "max_box_side_rel", "tensor_rms_rel",
+                "principal_moment_rel", "residual_rms",
+                "n_knots", "knot_spacing_s", "deviation_weight", "ridge",
+                "n_invalid",
+            ):
+                assert key in shape
+            assert shape["knot_spacing_s"] == 0.08
+            assert shape["deviation_weight"] == 0.03
+
+        frames = payload["replay"]["windows"]
+        assert len(frames) == 2
+        for frame in frames:
+            n = len(frame["t"])
+            inertia = np.asarray(frame["inertia"], float)
+            assert inertia.shape == (n, 3, 3)
+            assert np.all(np.isfinite(inertia))
+            assert np.allclose(
+                inertia, np.swapaxes(inertia, 1, 2), atol=2e-6,
+            )
+            assert np.allclose(
+                np.trace(inertia, axis1=1, axis2=2), 1.0, atol=2e-5,
+            )
+            assert len(frame["inertia_valid"]) == n
+            assert all(isinstance(x, bool) for x in frame["inertia_valid"])
+            assert any(frame["inertia_valid"])
+            sides = np.asarray(frame["box_sides"], float)
+            assert np.all(sides > 0.0)
+            assert np.allclose(np.prod(sides, axis=1), 1.0, atol=2e-3)
+
+        markdown = format_replay_report_markdown(report)
+        assert "smooth" in markdown and "capture.csv" in markdown
+        assert "приор отклонения" in markdown
+
+        # Метод по умолчанию остаётся скользящим, отчёт аддитивен.
+        report_default, payload_default = build_replay_report(csv_path)
+        assert report_default["processing"]["inertia_tracking"]["method"] == "sliding"
+        assert "window_s" in report_default["processing"]["inertia_tracking"]
+        assert payload_default["replay"]["inertia_method"] == "sliding"
+        assert "shape_change" not in report_default["windows"][0]
+
+        out = root / "smooth"
+        report_w, paths = write_replay_report(
+            csv_path, out, inertia_method="smooth", smooth_prior_weight=0.03,
+        )
+        assert report_w["processing"]["inertia_tracking"]["method"] == "smooth"
+        assert (
+            report_w["processing"]["inertia_tracking"]["deviation_weight"]
+            == 0.03
+        )
+        for key in ("report", "markdown", "viewer"):
+            assert paths[key].is_file() and paths[key].stat().st_size > 0
+
+        cli_out = root / "cli_smooth"
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = live.main([
+                "--replay", str(csv_path), "--out-dir", str(cli_out),
+                "--inertia-method", "smooth", "--smooth-knot-s", "0.08",
+                "--smooth-prior-weight", "0.03",
+            ])
+        assert code == 0
+        cli_report = json.loads(
+            (cli_out / "replay.json").read_text(encoding="utf-8"),
+        )
+        cli_tracking = cli_report["processing"]["inertia_tracking"]
+        assert cli_tracking["method"] == "smooth"
+        assert cli_tracking["knot_spacing_s"] == 0.08
+        assert cli_tracking["deviation_weight"] == 0.03
+
+        for bad_method in ("", "tv", None):
+            try:
+                build_replay_report(csv_path, inertia_method=bad_method)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("invalid inertia method must fail")
+        for bad_knot in (0.0, -0.1, float("inf"), float("nan")):
+            try:
+                build_replay_report(
+                    csv_path, inertia_method="smooth", smooth_knot_s=bad_knot,
+                )
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("invalid smooth knot spacing must fail")
+        for bad_weight in (-0.01, float("inf"), float("nan")):
+            try:
+                build_replay_report(
+                    csv_path, inertia_method="smooth",
+                    smooth_prior_weight=bad_weight,
+                )
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(
+                    "invalid smooth prior weight must fail"
+                )
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert live.main(["--inertia-method", "smooth"]) == 2
+            assert live.main(["--smooth-knot-s", "0.1"]) == 2
+            assert live.main(["--smooth-prior-weight", "0.02"]) == 2
+            assert live.main([
+                "--replay", str(csv_path), "--out-dir", str(cli_out),
+                "--smooth-knot-s", "0",
+            ]) == 2
+            assert live.main([
+                "--replay", str(csv_path), "--out-dir", str(cli_out),
+                "--smooth-knot-s", "nan",
+            ]) == 2
+            assert live.main([
+                "--replay", str(csv_path), "--out-dir", str(cli_out),
+                "--smooth-prior-weight", "-0.1",
+            ]) == 2
+            assert live.main([
+                "--replay", str(csv_path), "--out-dir", str(cli_out),
+                "--smooth-prior-weight", "nan",
+            ]) == 2
+
+
 if __name__ == "__main__":
     tests = [
         test_protocol_mask,
@@ -1325,6 +1663,9 @@ if __name__ == "__main__":
         test_flash_record_cli,
         test_window_report_export,
         test_replay_report_export,
+        test_replay_report_bin_source,
+        test_replay_report_passport_without_box_and_visualization,
+        test_replay_report_smooth_inertia,
     ]
     for test in tests:
         test()

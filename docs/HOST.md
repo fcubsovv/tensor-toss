@@ -31,7 +31,7 @@ host/tensor_toss/
 │   ├── store.py          ExperimentStore: reports/<body>/<session>
 │   ├── importer.py       импорт .bin → новая сессия reports/<body>/<session>
 │   ├── window_report.py  офлайн-паспорт по размеченным окнам + 3D HTML
-│   └── replay_report.py  авто-реплей: окна, траектория, скользящий бокс + 3D HTML
+│   └── replay_report.py  авто-реплей CSV/.bin: окна, траектория, скользящий бокс + 3D HTML
 ├── io/csv.py             длинный CSV
 └── ui/
     ├── gui.py            Tkinter-окно
@@ -96,9 +96,12 @@ PYTHONPATH=host python3 -m tensor_toss [опции]
 | `--analyze-windows CSV` | — | офлайн-фит размеченных окон из CSV и отчёт `passport.json`/`report.md`/`viewer.html`, выйти |
 | `--windows-config JSON` | — | конфиг окон и окон покоя для `--analyze-windows` |
 | `--out-dir DIR` | — | каталог артефактов для `--analyze-windows` или `--replay` |
-| `--replay CSV` | — | авто-найти окна полёта в CSV, построить траекторию/бокс и `replay.json`/`report.md`/`viewer.html`, выйти |
+| `--replay CSV\|BIN` | — | авто-найти окна полёта в CSV или `.bin`, построить траекторию/бокс и `replay.json`/`report.md`/`viewer.html`, выйти |
 | `--passport JSON` | — | необязательный паспорт тела для `--replay`: калибровка acc, геометрия датчиков, имя и масштаб бокса |
 | `--inertia-window SECONDS` | `0.2` | окно скользящей аппроксимации отношений моментов инерции для `--replay` (положительное число секунд) |
+| `--inertia-method {sliding,smooth}` | `sliding` | метод оценки $I(t)$ в окнах `--replay`: скользящий по умолчанию или опциональный гладкий совместный сплайн |
+| `--smooth-knot-s SECONDS` | `0.10` | шаг узлов B-сплайна для `--inertia-method smooth` (положительное число секунд) |
+| `--smooth-prior-weight W` | `0.02` | приор амплитуды отклонения от опорного тензора для `--inertia-method smooth` (конечное число $\ge 0$) |
 
 Если переданы `--odr`, `--acc-range` и т.п., host перед стартом потока
 отправляет `set …`; иначе используются настройки прошивки.
@@ -106,8 +109,11 @@ PYTHONPATH=host python3 -m tensor_toss [опции]
 `--analyze-windows`, `--replay` — взаимоисключающие команды: они не сочетаются
 с `--gui`, `--csv` и друг с другом (исключение — `--raw-out` только с
 `--flash-get`); для `--analyze-windows` обязательны `--windows-config` и
-`--out-dir`, для `--replay` обязателен `--out-dir`, а `--passport` и
-`--inertia-window` допустимы только с `--replay`.
+`--out-dir`, для `--replay` обязателен `--out-dir`, а `--passport`,
+`--inertia-window`, `--inertia-method`, `--smooth-knot-s` и
+`--smooth-prior-weight` допустимы только с `--replay`
+(`--smooth-knot-s` должен быть положительным и конечным,
+`--smooth-prior-weight` — конечным и неотрицательным).
 `--flash-record` принимает опциональный аргумент `SECONDS` (`1..30`), без
 аргумента действует максимум `30` с.
 
@@ -277,10 +283,23 @@ sequenceDiagram
 
 ### Авто-реплей: `--replay`
 
-`--replay CSV --out-dir DIR [--passport JSON] [--inertia-window SECONDS]`
-не требует размеченных окон: физика автопоиска и трекинга остаётся в
-`body/`, а `replay_report.py` только оркестрирует пайплайн и сохраняет
-`replay.json` (`vpv.replay.v1`), `report.md` и `viewer.html`.
+`--replay CSV|BIN --out-dir DIR [--passport JSON] [--inertia-window SECONDS]
+[--inertia-method {sliding,smooth}] [--smooth-knot-s SECONDS]
+[--smooth-prior-weight W]`
+не требует размеченных окон: принимает длинный CSV host или запись `.bin`
+(декодируется тем же `iter_recording` + `CaptureBuffer`; legacy
+`modeling/experiments/transform_to_csv.py` не используется). В `.bin`
+`CaptureBuffer.flight()` выравнивает acc/gyro каждого датчика по объединению
+меток, а `flight_from_channels` интерполирует все датчики на общую сетку в
+пересечении их диапазонов; ранний обрыв одного датчика обрезает запись,
+live-логика `sensor_lost` здесь не применяется. Физика автопоиска и
+трекинга остаётся в `body/`, а
+`replay_report.py` только оркестрирует пайплайн и сохраняет `replay.json`
+(`vpv.replay.v1`, аддитивно: `source.name/kind`, `box_scale_source`,
+`inertia`/`inertia_valid` в кадрах окон), `report.md` и `viewer.html`.
+Визуализация payload в Matplotlib (`see.py`, `throw_replay.py`) и контракт
+полей описаны в [REPLAY.md](REPLAY.md), физика — в
+[THROW_PHYSICS.md](THROW_PHYSICS.md).
 
 - `detect_flights` (`body/experiment/windows.py`) находит опоры/покои по
   gyro и норме acc, сканирует качество формы, грубо оценивает $\rho_0$ по
@@ -297,13 +316,33 @@ sequenceDiagram
   (`box_sides_from_axis_moments`): бокс ориентирован по фиксированным осям
   B (датчика S0) и вращается вместе с датчиками, стороны берутся из
   диагональных компонент $I_{xx},I_{yy},I_{zz}$ в B (внедиагональные
-  компоненты в бокс не входят). Ширина окна по умолчанию 0.2 с, задаётся
-  `--inertia-window SECONDS` и записывается в
-  `processing.inertia_tracking.window_s`.
+  компоненты в бокс не входят). Сырой симметричный тензор по кадрам лежит
+  в `InertiaTrack.inertia` и попадает в payload как `frames[].inertia` с
+  маской `inertia_valid` (невалидные кадры заполнены ближайшим валидным).
+  Ширина окна по умолчанию 0.2 с, задаётся `--inertia-window SECONDS` и
+  записывается в `processing.inertia_tracking.window_s`.
+- `--inertia-method smooth` (по умолчанию остаётся `sliding`) включает
+  опциональную гладкую совместную оценку $I(t)$ по всему окну
+  (`track_flight_inertia_smooth`): опорный тензор — базовая форма, ищутся
+  кубические B-сплайны trace-free отклонений от неё с шагом
+  `--smooth-knot-s` (по умолчанию 0.1 с), а `--smooth-prior-weight`
+  (по умолчанию 0.02) задаёт приор амплитуды отклонения от опоры.
+  Записываются `processing.inertia_tracking.method="smooth"` /
+  `knot_spacing_s` / `deviation_weight`, `replay.smooth_prior_weight`, а
+  также `windows[].shape_change` с диагностикой изменения формы (включая
+  `deviation_weight` и `n_invalid`); фоновая дорожка вне окон остаётся
+  скользящей.
 - `--passport JSON` (схема `vpv.body_passport.v1`) применяет покомпонентную
-  калибровку acc (`scale_s`, `bias_sensor_m_s2`), подставляет геометрию
-  $p_i,C_i$ и масштаб бокса; без паспорта используются сырой acc и
-  геометрия из самих окон.
+  калибровку acc (`scale_s`, `bias_sensor_m_s2`) и подставляет геометрию
+  $p_i,C_i$ (несовпадение числа датчиков с записью — ошибка `ValueError`);
+  без паспорта используются сырой acc и геометрия из самих окон.
+  `box_scale_source="passport"` ставится только если в паспорте реально
+  применены валидные `equivalent_box_m.a,b,c`; иначе источник `default` и
+  масштаб `0.12` м.
+- Кадры окон в payload теперь несут `inertia` (симметричный $I/\operatorname{tr}I$ в B)
+  и `inertia_valid`; `viewer.html` остался без изменений и эти поля не
+  использует. Для просмотра тензора и точного окна в Matplotlib есть
+  `python3 see.py ...` (см. [REPLAY.md](REPLAY.md)).
 - Автоматический `viewer.html` проигрывает всю шкалу записи: окна бросков
   выделены на таймлайне и в списке; камера вращается ЛКМ, двигается
   ПКМ / Shift+ЛКМ / средней кнопкой и масштабируется колесом (`R` или
@@ -660,7 +699,10 @@ PYTHONPATH=host:. python3 host/tests/test_host.py
 | `test_flash_link_commands` | `Link`: `save start/status/stop`, `failed`, `dropped/enqueued`, `remove` |
 | `test_flash_record_cli` | `--flash-record`: запись до авто-стопа, повторный запуск → `rec_002.bin`, Ctrl-C → `save stop`, `--flash-remove`, валидация флагов |
 | `test_window_report_export` | синтетические 2 окна → `passport.json`/`report.md`/`viewer.html`, `include=false`, валидация конфига и CLI |
-| `test_replay_report_export` | авто-реплей двух синтетических бросков → окна/траектория/скользящий бокс, полная временная дорожка с приближёнными промежутками, `replay.json`/`report.md`/`viewer.html`, паспорт с калибровкой и геометрией, CLI `--replay`/`--inertia-window` |
+| `test_replay_report_export` | авто-реплей двух синтетических бросков → окна/траектория/скользящий бокс, полная временная дорожка с приближёнными промежутками, `replay.json`/`report.md`/`viewer.html`, паспорт с калибровкой и геометрией, CLI `--replay`/`--inertia-window`, `inertia`/`inertia_valid` в кадрах |
+| `test_replay_report_bin_source` | авто-реплей из `.bin` → `source.kind="bin"`, `box_scale_source`, `inertia`/`inertia_valid`, ошибка на неизвестное расширение |
+| `test_replay_report_passport_without_box_and_visualization` | паспорт без `equivalent_box_m` → `box_scale_source="default"` и 0.12 м; payload проходит `modeling.visualization.throw_replay.build_replay_scene`; пустой/битый `.bin` → `ValueError` |
+| `test_replay_report_smooth_inertia` | `inertia_method="smooth"`/`smooth_knot_s`/`smooth_prior_weight` в `build_replay_report` и `write_replay_report`, `processing.inertia_tracking`, `windows[].shape_change`, `inertia`/`inertia_valid`, CLI-флаги и ошибки неверного метода/шага/приора; метод по умолчанию остаётся `sliding` |
 
 > [!WARNING]
 > Host пока не делает: 6-позиционную калибровку acc, оценку временных

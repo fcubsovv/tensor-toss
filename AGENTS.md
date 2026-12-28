@@ -63,3 +63,24 @@ work, not what the project is.
   repository docs rather than relying on memory.
 - Do not perform destructive operations, release builds, or irreversible
   changes without explicit confirmation.
+
+## Documentation and context
+
+- Read docs first, then only the documents relevant to the task.
+- Do not scan the whole repository unless the task requires it.
+- Keep docs short (about one page): topic -> file.
+- Record unfinished work and decisions in docs/PROGRESS.md.
+
+## Agent roles
+
+- lead: talks to the user and delegates. It does not write code.
+- architect: plans, only for tasks affecting several modules.
+- coder_free: default coder.
+- coder_paid: only when coder_free hits a usage limit.
+- reviewer: one pass for significant changes; at most two fix rounds.
+- Subagents do not delegate further. If a design choice is needed, they
+  stop and return the question with 2-3 options; lead asks the user.
+
+## Secrets
+
+- Never read, print or commit .env files, API keys or credentials.

@@ -651,6 +651,18 @@ def test_auto_detect_track_trajectory():
     assert np.allclose(track.axes, np.eye(3))
     assert np.allclose(track.ratios.max(axis=1), 1.0)
     assert np.all(track.residual < 0.02)
+    assert track.inertia is not None
+    assert track.inertia.shape == (len(traj.t), 3, 3)
+    assert np.all(np.isfinite(track.inertia))
+    assert np.allclose(
+        track.inertia, np.swapaxes(track.inertia, 1, 2), atol=1e-12,
+    )
+    assert np.allclose(
+        np.trace(track.inertia, axis1=1, axis2=2), 1.0, atol=1e-9,
+    )
+    diag = np.diagonal(track.inertia, axis1=1, axis2=2)
+    diag_scaled = diag / np.max(diag, axis=1, keepdims=True)
+    assert np.allclose(diag_scaled, track.ratios, atol=1e-9)
     ordered = box_sides_from_axis_moments(
         np.array([0.30, 0.45, 0.25]),
     )
@@ -658,7 +670,10 @@ def test_auto_detect_track_trajectory():
     assert ordered[2] > ordered[0] > ordered[1]
 
     # Окно скользящей формы настраивается и проверяется.
-    from body.identification.tracking import DEFAULT_WINDOW_S
+    from body.identification.tracking import (
+        DEFAULT_WINDOW_S,
+        track_inertia_shape,
+    )
     assert 0.0 < DEFAULT_WINDOW_S < 0.3
     track_small = track_flight_inertia(
         flight.between(window.start_s, window.end_s),
@@ -682,6 +697,30 @@ def test_auto_detect_track_trajectory():
             pass
         else:
             raise AssertionError("invalid inertia window must fail")
+
+    # Невалидные кадры получают ближайший валидный тензор (как ratios/sides).
+    fs = 800.0
+    t_bad = np.arange(0.0, 1.2, 1.0 / fs)
+    omega_bad = np.zeros((len(t_bad), 3))
+    moving = t_bad > 0.6
+    tm = t_bad[moving] - 0.6
+    omega_bad[moving, 0] = np.sin(2.0 * np.pi * 3.0 * tm)
+    omega_bad[moving, 1] = np.cos(2.0 * np.pi * 2.0 * tm)
+    omega_bad[moving, 2] = 0.5 * np.sin(2.0 * np.pi * 4.0 * tm)
+    ref = fit.body.inertia / np.trace(fit.body.inertia)
+    sparse_track = track_inertia_shape(t_bad, omega_bad, ref, window_s=0.2)
+    assert sparse_track.inertia is not None
+    assert sparse_track.inertia.shape == (len(t_bad), 3, 3)
+    assert (~sparse_track.valid).any() and sparse_track.valid.any()
+    valid_idx = np.flatnonzero(sparse_track.valid)
+    for k in np.flatnonzero(~sparse_track.valid):
+        nearest = valid_idx[np.argmin(np.abs(valid_idx - k))]
+        assert np.allclose(sparse_track.inertia[k],
+                           sparse_track.inertia[nearest])
+        assert np.allclose(sparse_track.ratios[k],
+                           sparse_track.ratios[nearest])
+        assert np.allclose(sparse_track.box_sides[k],
+                           sparse_track.box_sides[nearest])
 
     # Некорректные моменты проецируются в допустимый бокс единичного объёма.
     fallback = np.array([0.46, 0.75, 1.0])

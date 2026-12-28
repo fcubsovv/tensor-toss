@@ -143,7 +143,11 @@ flowchart BT
 .
 ├── README.md                     визитка + быстрый старт
 ├── AGENTS.md                     правила работы агентов
-├── docs/                         эта документация
+├── see.py                        CLI Matplotlib-реплея броска (.bin/.csv)
+├── docs/                         документация: ARCHITECTURE, BODY, HOST, DATA,
+│                                 EXPERIMENTS, FIRMWARE, THEORY,
+│                                 THROW_PHYSICS (физика окна/v0/I(t)),
+│                                 REPLAY (payload, throw_replay.py, see.py)
 ├── tensor-toss/                  прошивка ESP32
 │   ├── platformio.ini            env esp32dev, monitor 921600
 │   ├── scripts/gen_wifi_config.py
@@ -176,6 +180,10 @@ flowchart BT
 │   ├── simulation/flight.py
 │   ├── tests/test_body.py
 │   └── examples/                 demo.py, from_csv.py
+├── modeling/                     исследовательские модели и визуализация
+│   ├── visualization/throw_replay.py  визуализация payload реплея (без физики)
+│   ├── tests/test_throw_visualization.py
+│   └── ...                       ingest/estimation/simulation/geometry (legacy)
 ├── measurements/                 исходные записи: A/ (2 броска + 2 маятника), reference/throw2.csv
 ├── reports/                      A/passport/ (итоговый паспорт); сессии <YYYYMMDD_HHMMSS>/ создаются GUI/импортом и игнорируются git
 ├── templates/                    experiment_log.csv, passport_schema.json, window_config.json
@@ -283,7 +291,8 @@ flowchart LR
 | `attempts/*.json` | `Experiment` | человек/разбор | [HOST.md](HOST.md) |
 | `summary.json`, `summary.md` | `body/experiment/report.py` | человек, паспорт | [BODY.md](BODY.md) |
 | `passport.json`, `report.md`, `viewer.html` | `host/.../window_report.py` (`--analyze-windows`) | человек, 3D-просмотр | [HOST.md](HOST.md) |
-| `replay.json`, `report.md`, `viewer.html` | `host/.../replay_report.py` (`--replay`) | человек, авто-3D-просмотр | [HOST.md](HOST.md) |
+| `replay.json`, `report.md`, `viewer.html` | `host/.../replay_report.py` (`--replay`) | человек, авто-3D-просмотр; в payload кадры окон содержат `inertia`/`inertia_valid`, источник `.bin`/`.csv` и `box_scale_source` | [HOST.md](HOST.md), [REPLAY.md](REPLAY.md) |
+| PNG/GIF/MP4 реплея окна | `modeling/visualization/throw_replay.py` через `see.py` | человек, покадровый просмотр точного окна | [REPLAY.md](REPLAY.md) |
 | `templates/passport_schema.json` | шаблон | ручное заполнение | [DATA.md](DATA.md) |
 
 ## Что и как проверяется
@@ -291,7 +300,9 @@ flowchart LR
 | Команда | Что покрывает |
 |---|---|
 | `PYTHONPATH=. python3 body/tests/test_body.py` | алгебра `I`, Штейнер, форма `I`, ЦМ/`p_i`/`C_i`, общее ускорение, масштаб, трифиляр, крутильный эталон, 4+ оси маятника, сегментация, кампания, отчёт, CSV, два датчика и отказ третьего (пересечение окон, ось маятника в S1), автопоиск/трекинг/траектория |
-| `PYTHONPATH=host:. python3 host/tests/test_host.py` | маска активных датчиков, `SensorClock` и выбросы, защита `dt`, фильтр `seq`, декодирование FIFO, полный GUI-сценарий на 2 датчиках, пропавший третий датчик и `sensor_lost`, предупреждение калибровки, импорт `.bin`, загрузка `FILE_DUMP`, CLI `--flash-record` (авто-стоп, повторная запись, Ctrl-C) и `--flash-remove`, офлайн-отчёт `passport.json`/`viewer.html` по окнам, авто-реплей `--replay` и паспорт |
+| `PYTHONPATH=host:. python3 host/tests/test_host.py` | маска активных датчиков, `SensorClock` и выбросы, защита `dt`, фильтр `seq`, декодирование FIFO, полный GUI-сценарий на 2 датчиках, пропавший третий датчик и `sensor_lost`, предупреждение калибровки, импорт `.bin`, загрузка `FILE_DUMP`, CLI `--flash-record` (авто-стоп, повторная запись, Ctrl-C) и `--flash-remove`, офлайн-отчёт `passport.json`/`viewer.html` по окнам, авто-реплей `--replay` из CSV и `.bin` (поля `inertia`/`inertia_valid` в кадрах) и паспорт |
+| `PYTHONPATH=. python3 -m unittest modeling.tests.test_throw_visualization -v` | сборка сцены по payload в `throw_replay.py`, $C_i^\top$ и масштаб бокса, fallback старого payload, PNG/GIF без дисплея |
+| `python3 see.py measurements/A/throw_001.bin --passport reports/A/passport/passport.json --list-windows` | ручной smoke нового CLI реплея (список окон, `see.py` не требует `PYTHONPATH` из корня) |
 | `PYTHONPATH=. python3 body/examples/demo.py` | синтетический полёт → форма → абсолютный паспорт |
 | `cd tensor-toss && pio run -e esp32dev` | сборка прошивки |
 

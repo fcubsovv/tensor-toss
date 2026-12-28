@@ -55,6 +55,11 @@ from .identification.tracking import (
     track_flight_inertia,
     track_inertia_shape,
 )
+from .identification.tracking_smooth import (
+    SmoothInertiaTrack,
+    track_flight_inertia_smooth,
+    track_inertia_smooth,
+)
 from .io.csv import flight_from_channels, load_host_csv, write_host_csv
 from .scaling.inertia import (
     ScaleResult,
@@ -96,6 +101,7 @@ __all__ = [
     "SegmentSearch",
     "SensorArray",
     "ShapeScan",
+    "SmoothInertiaTrack",
     "Trajectory",
     "apply_acc_calibration",
     "axis_from_gyro",
@@ -130,7 +136,9 @@ __all__ = [
     "simulate_flight",
     "to_components",
     "track_flight_inertia",
+    "track_flight_inertia_smooth",
     "track_inertia_shape",
+    "track_inertia_smooth",
     "trajectory_window",
     "write_host_csv",
     "torsion_constant",

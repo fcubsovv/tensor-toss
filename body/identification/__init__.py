@@ -19,12 +19,18 @@ from .tracking import (
     track_flight_inertia,
     track_inertia_shape,
 )
+from .tracking_smooth import (
+    SmoothInertiaTrack,
+    track_flight_inertia_smooth,
+    track_inertia_smooth,
+)
 
 __all__ = [
     "FlightFit",
     "InertiaTrack",
     "MotionModel",
     "ShapeScan",
+    "SmoothInertiaTrack",
     "Trajectory",
     "apply_acc_calibration",
     "body_kinematics",
@@ -35,6 +41,8 @@ __all__ = [
     "prepare_motion",
     "scan_shape_quality",
     "track_flight_inertia",
+    "track_flight_inertia_smooth",
     "track_inertia_shape",
+    "track_inertia_smooth",
     "trajectory_window",
 ]

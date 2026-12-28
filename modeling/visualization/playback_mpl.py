@@ -519,6 +519,7 @@ def render_full_stream_animation(
     lambda_tv: float = 0.04,
     max_shape_samples: int = 1200,
     title: str = "Full Uncut CSV Timeline",
+    box_override: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
     show: bool = False,
 ) -> Any:
     """Animate the ENTIRE synchronized CSV stream (zero time trimmed) from first to last sample.
@@ -630,7 +631,12 @@ def render_full_stream_animation(
     has_morph_data = False
     shape_note = ""
 
-    if shape_scope == "full_stream":
+    box_axes = np.eye(3)  # главные оси инерции в осях датчика 0
+    if box_override is not None:
+        true_dims, box_axes, is_feas = box_override
+        has_morph_data = True
+        shape_note = "windowed box fit"
+    elif shape_scope == "full_stream":
         from ..estimation.state_space_tv import fit_time_varying_inertia
         from ..estimation.static_tensor import solve_static_shape
         from ..schemas import UniformGridFrame
@@ -805,7 +811,7 @@ def render_full_stream_animation(
         trail_ln = None
 
     def _verts_at(k: int) -> np.ndarray:
-        return (_UNIT_CORNERS * vis_dims[k][None, :]) @ R_wb_all[k].T + pos[k][None, :]
+        return (_UNIT_CORNERS * vis_dims[k][None, :]) @ (R_wb_all[k] @ box_axes).T + pos[k][None, :]
 
     v0_mesh = _verts_at(0)
     poly = Poly3DCollection(
@@ -830,7 +836,7 @@ def render_full_stream_animation(
 
         p_k = pos[k]
         for ax_i, ln in enumerate(axis_lines):
-            tip = p_k + R_wb_all[k, :, ax_i] * axis_len
+            tip = p_k + (R_wb_all[k] @ box_axes)[:, ax_i] * axis_len
             ln.set_data([p_k[0], tip[0]], [p_k[1], tip[1]])
             ln.set_3d_properties([p_k[2], tip[2]])
 
@@ -846,6 +852,8 @@ def render_full_stream_animation(
 
         d = true_dims[k]
         feas = "ok" if bool(is_feas[k]) else "flat"
+        if box_override is not None:
+            feas = "measured" if bool(is_feas[k]) else "held, not measured"
         extra = f" | (a,b,c)=({d[0]:.2f},{d[1]:.2f},{d[2]:.2f}) [{feas}]" if has_morph_data else ""
         hud.set_text(
             f"t={tk:.2f}/{T_total:.2f}s | {reg.upper()} | "
