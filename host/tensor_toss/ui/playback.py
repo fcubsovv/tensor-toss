@@ -53,6 +53,7 @@ _ELLIPSOID_RADIUS = 0.082
 _OMEGA_SCALE = 0.007
 _MOMENTUM_LEN = 0.100
 _DEFAULT_BOX_SCALE_M = 0.12
+_FRAME_INTERVAL_S = 1.0 / 60.0
 
 
 def _rgb(color: str) -> tuple[int, int, int]:
@@ -351,6 +352,11 @@ class PlaybackViewer(tk.Frame):
         self._last_tick: float | None = None
         self._context_key: object = object()
         self._after_id: str | None = None
+        self._timeline_key: tuple[int, int] | None = None
+        self._timeline_playhead: int | None = None
+        self._timeline_window_items: list[int] = []
+        self._timeline_base_styles: list[tuple[str, str, int]] = []
+        self._timeline_active = -2
         self.follow = False
         self.view = self._compute_view()
         self.show = {
@@ -365,7 +371,7 @@ class PlaybackViewer(tk.Frame):
         self._build_ui()
         self._bind_keys()
         self.bind("<Destroy>", self._on_destroy)
-        self._after_id = self.after(33, self._tick)
+        self._after_id = self.after(0, self._tick)
 
     # ---- UI ---------------------------------------------------------------
     def _build_ui(self) -> None:
@@ -818,11 +824,11 @@ class PlaybackViewer(tk.Frame):
         self._after_id = None
         if not self.winfo_exists():
             return
-        now = time.monotonic()
+        frame_start = time.monotonic()
         if self._last_tick is None:
-            self._last_tick = now
-        dt = min(0.06, max(0.0, now - self._last_tick))
-        self._last_tick = now
+            self._last_tick = frame_start
+        dt = min(0.06, max(0.0, frame_start - self._last_tick))
+        self._last_tick = frame_start
         if self.playing and dt > 0.0:
             start, end = self._range()
             duration = max(end - start, 1e-9)
@@ -834,7 +840,13 @@ class PlaybackViewer(tk.Frame):
                     self.t = end
                     self.playing = False
             self._refresh_ui()
-        self._after_id = self.after(33, self._tick)
+        # Компенсируем время отрисовки, чтобы держать ~60 кадров/с,
+        # а не складывать интервал after с временем кадра.
+        elapsed = time.monotonic() - frame_start
+        delay_ms = max(
+            0, int(round((_FRAME_INTERVAL_S - elapsed) * 1000.0)),
+        )
+        self._after_id = self.after(delay_ms, self._tick)
 
     def _refresh_ui(self) -> None:
         frame = self.data.frame_at(self.t, self.wi)
@@ -1133,47 +1145,79 @@ class PlaybackViewer(tk.Frame):
         if not hasattr(self, "timeline"):
             return
         canvas = self.timeline
-        canvas.delete("all")
         width = max(canvas.winfo_width(), 1)
         height = max(canvas.winfo_height(), 52)
         span = max(self.data.t_end - self.data.t_start, 1e-9)
 
         def xpos(t: float) -> float:
-            return width * _clamp((float(t) - self.data.t_start) / span, 0.0, 1.0)
+            return width * _clamp(
+                (float(t) - self.data.t_start) / span, 0.0, 1.0,
+            )
 
-        step = 2.0 if span > 12 else (1.0 if span > 5 else 0.5)
-        t = math.floor(self.data.t_start / step) * step
-        end = self.data.t_end + 1e-9
-        while t <= end:
-            x = xpos(t)
-            canvas.create_line(x, 0, x, height - 12, fill="#17242f")
-            if x < width - 24:
-                canvas.create_text(x + 2, height - 3, text=f"{t:.0f} с",
-                                   anchor="sw", fill=_DIM,
-                                   font=("Helvetica", 8))
-            t += step
-        rest = self.report.get("processing", {}).get("rest_windows_s", [])
-        for a, b in rest:
-            canvas.create_rectangle(
-                xpos(a), height - 16, max(xpos(a) + 2, xpos(b)), height - 12,
-                fill="#4a6178", outline="",
+        key = (width, height)
+        if key != self._timeline_key:
+            self._timeline_key = key
+            canvas.delete("all")
+            step = 2.0 if span > 12 else (1.0 if span > 5 else 0.5)
+            t = math.floor(self.data.t_start / step) * step
+            end = self.data.t_end + 1e-9
+            while t <= end:
+                x = xpos(t)
+                canvas.create_line(x, 0, x, height - 12, fill="#17242f")
+                if x < width - 24:
+                    canvas.create_text(
+                        x + 2, height - 3, text=f"{t:.0f} с",
+                        anchor="sw", fill=_DIM, font=("Helvetica", 8),
+                    )
+                t += step
+            rest = self.report.get("processing", {}).get("rest_windows_s", [])
+            for a, b in rest:
+                canvas.create_rectangle(
+                    xpos(a), height - 16,
+                    max(xpos(a) + 2, xpos(b)), height - 12,
+                    fill="#4a6178", outline="",
+                )
+            self._timeline_window_items = []
+            self._timeline_base_styles = []
+            for w in self.data.windows:
+                x0, x1 = xpos(w["start_s"]), xpos(w["end_s"])
+                included = bool(w.get("included"))
+                fill = "#1f6f67" if included else "#5a2d2a"
+                outline = "#4fc3b5" if included else _BAD
+                self._timeline_window_items.append(canvas.create_rectangle(
+                    x0, 8, max(x0 + 3, x1), 30,
+                    fill=fill, outline=outline, width=1,
+                ))
+                self._timeline_base_styles.append((outline, fill, 1))
+            self._timeline_playhead = canvas.create_line(
+                0, 4, 0, height - 4, fill="#ffffff", width=2,
             )
+            self._timeline_active = -2
+
         active = self._current_window()
-        for i, w in enumerate(self.data.windows):
-            x0, x1 = xpos(w["start_s"]), xpos(w["end_s"])
-            included = bool(w.get("included"))
-            fill = "#1f6f67" if included else "#5a2d2a"
-            outline = "#4fc3b5" if included else _BAD
-            width_px = 2 if i == active else 1
-            if i == active:
-                outline = "#f4f7fa"
-            canvas.create_rectangle(
-                x0, 8, max(x0 + 3, x1), 30,
-                fill=fill, outline=outline, width=width_px,
+        if active != self._timeline_active:
+            if 0 <= self._timeline_active < len(
+                self._timeline_window_items
+            ):
+                outline, fill, width_px = self._timeline_base_styles[
+                    self._timeline_active
+                ]
+                canvas.itemconfigure(
+                    self._timeline_window_items[self._timeline_active],
+                    outline=outline, fill=fill, width=width_px,
+                )
+            if 0 <= active < len(self._timeline_window_items):
+                canvas.itemconfigure(
+                    self._timeline_window_items[active],
+                    outline="#f4f7fa", width=2,
+                )
+            self._timeline_active = active
+
+        if self._timeline_playhead is not None:
+            playhead = xpos(self.t)
+            canvas.coords(
+                self._timeline_playhead, playhead, 4, playhead, height - 4,
             )
-        playhead = xpos(self.t)
-        canvas.create_line(playhead, 4, playhead, height - 4,
-                           fill="#ffffff", width=2)
 
 
 def load_playback_report(path: str | Path) -> dict:

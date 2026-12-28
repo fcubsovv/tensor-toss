@@ -3,6 +3,7 @@
 import queue
 import sys
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog
@@ -28,7 +29,7 @@ _BUTTON = dict(
 _ENTRY = dict(
     bg="#0b1014", fg=_FG, insertbackground=_FG, relief=tk.FLAT, width=9,
 )
-_UI_POLL_MS = 30
+_UI_FRAME_INTERVAL_S = 1.0 / 60.0
 _WINDOW_GEOMETRY = "1180x720"
 
 
@@ -124,7 +125,7 @@ class App:
             daemon=True,
         )
         self.worker.start()
-        self.root.after(_UI_POLL_MS, self._pump)
+        self.root.after(0, self._pump)
 
     def _select_sensor(self):
         self.sensor = self.sensor_var.get()
@@ -293,6 +294,7 @@ class App:
             self._refresh_exp_status()
 
     def _pump(self):
+        frame_start = time.monotonic()
         error = None
         done = False
         while True:
@@ -352,7 +354,11 @@ class App:
         else:
             self.viewer.render(Quat.identity(), Vec3(0.0, 0.0, 0.0))
         if not done:
-            self.root.after(_UI_POLL_MS, self._pump)
+            elapsed = time.monotonic() - frame_start
+            delay_ms = max(
+                0, int(round((_UI_FRAME_INTERVAL_S - elapsed) * 1000.0)),
+            )
+            self.root.after(delay_ms, self._pump)
 
     def _on_close(self):
         self.stop_event.set()
