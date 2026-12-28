@@ -101,6 +101,59 @@ def body_report_payload(
     })
 
 
+def passport_summary_payload(
+    passport: dict,
+    *,
+    source: str | Path | None = None,
+) -> dict[str, Any]:
+    """Самодостаточный блок паспорта для отчётов/плеера.
+
+    Копирует исходные поля `vpv.body_passport.v1` и добавляет вычисленные
+    главные моменты/масштаб, если их нет в явном виде.
+    """
+    if not isinstance(passport, dict):
+        raise ValueError("passport must be a JSON object")
+    summary: dict[str, Any] = dict(passport)
+    if source is not None:
+        summary["source_file"] = Path(source).name
+
+    shape = passport.get("inertia_shape_trace1")
+    if shape is not None:
+        try:
+            matrix = np.asarray(shape, float)
+            if matrix.shape == (3, 3) and np.all(np.isfinite(matrix)):
+                values, axes = np.linalg.eigh(0.5 * (matrix + matrix.T))
+                if "principal_moments_trace1" not in summary:
+                    summary["principal_moments_trace1"] = values.tolist()
+                if "principal_axes_in_A" not in summary:
+                    summary["principal_axes_in_A"] = axes.tolist()
+        except (TypeError, ValueError):
+            pass
+
+    absolute = passport.get("absolute_inertia_kg_m2")
+    if absolute is not None:
+        try:
+            matrix = np.asarray(absolute, float)
+            if matrix.shape == (3, 3) and np.all(np.isfinite(matrix)):
+                symmetric = 0.5 * (matrix + matrix.T)
+                values, axes = np.linalg.eigh(symmetric)
+                if "absolute_scale_factor_kg_m2" not in summary:
+                    summary["absolute_scale_factor_kg_m2"] = float(
+                        np.trace(symmetric)
+                    )
+                if "absolute_principal_moments_kg_m2" not in summary:
+                    summary["absolute_principal_moments_kg_m2"] = (
+                        values.tolist()
+                    )
+                if "absolute_principal_axes_in_A" not in summary:
+                    summary["absolute_principal_axes_in_A"] = (
+                        axes.tolist()
+                    )
+        except (TypeError, ValueError):
+            pass
+    return jsonable(summary)
+
+
 def fmt_vec(values, digits: int = 4) -> str:
     return "(" + ", ".join(f"{float(x):.{digits}f}" for x in values) + ")"
 

@@ -94,3 +94,17 @@ def equivalent_ellipsoid(mass: float, moments: np.ndarray) -> dict[str, float]:
     if np.any(values <= 0):
         raise ValueError("principal moments violate the triangle inequalities")
     return dict(zip("abc", np.sqrt(values)))
+
+
+def inertia_ellipsoid_semiaxes(moments: np.ndarray) -> np.ndarray:
+    """Полуоси эллипсоида инерции x^T I x = 1: 1/sqrt(I_i).
+
+    В отличие от `equivalent_ellipsoid`, это геометрический эллипсоид
+    тензора (для любого положительно определённого I), а не модель
+    однородного тела с той же массой.
+    """
+    m = np.asarray(moments, float)
+    if (m.shape != (3,) or not np.all(np.isfinite(m))
+            or np.any(m <= 0.0)):
+        raise ValueError("principal moments must be positive and finite")
+    return 1.0 / np.sqrt(m)

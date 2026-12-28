@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import math
 import struct
 import tempfile
 import time
@@ -36,7 +37,10 @@ from tensor_toss.experiment.window_report import (
     write_window_report,
 )
 from tensor_toss.model.attitude import AttitudeEstimator
-from tensor_toss.ui.playback import PlaybackData
+from tensor_toss.ui.passport_view import passport_summary_lines
+from tensor_toss.ui.pendulum_view import PendulumData, pendulum_summary_lines
+from tensor_toss.ui.playback import PlaybackData, ellipsoid_semi_axes
+from tensor_toss.ui.report_view import load_view_report
 
 
 class _DummyTransport(Transport):
@@ -1117,6 +1121,7 @@ def test_replay_report_export():
 
         report, payload = build_replay_report(csv_path)
         assert report["schema"] == "vpv.replay.v1"
+        assert "passport" not in report
         assert report["title"] == "3D-реплей бросков · capture.csv"
         assert report["fit"]["included_labels"] == ["Бросок 1", "Бросок 2"]
         assert report["fit"]["shape_valid"] is True
@@ -1269,6 +1274,9 @@ def test_replay_report_export():
         )
         assert report3["title"] == "Test <body> · 3D-реплей бросков"
         assert report3["processing"]["geometry_source"] == "passport"
+        assert report3["passport"]["body_id"] == "T"
+        assert report3["passport"]["mass_kg"] == 0.35
+        assert report3["passport"]["source_file"] == "passport.json"
         cal = report3["processing"]["acc_calibration"]
         assert cal["applied"] is True and cal["source"] == "passport.json"
         assert cal["scale_s"] == [1.0, 1.0]
@@ -1347,6 +1355,93 @@ def test_replay_report_export():
             raise AssertionError("invalid passport schema must fail")
 
 
+def test_demo_artifacts_and_views():
+    semi = ellipsoid_semi_axes([0.25, 1.0, 0.5], radius=0.08)
+    assert abs(semi[0] - 0.08) < 1e-12
+    assert abs(semi[1] - 0.04) < 1e-12
+    assert abs(semi[2] - 0.04 * math.sqrt(2.0)) < 1e-12
+    try:
+        ellipsoid_semi_axes([1.0, 0.0, 1.0])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("ellipsoid needs positive moments")
+
+    root = Path(__file__).resolve().parents[2]
+    demo_sh = root / "demo.sh"
+    assert demo_sh.is_file() and (demo_sh.stat().st_mode & 0o111)
+    index = json.loads(
+        (root / "reports/A/demo/index.json").read_text(encoding="utf-8"),
+    )
+    assert index["schema"] == "vpv.demo_index.v1"
+    tags = {item["tag"] for item in index["items"]}
+    assert tags == {"t1", "t2", "s1", "s2", "s3", "s4", "s5",
+                    "p1", "p2", "passport"}
+    for item in index["items"]:
+        path = (root / "reports/A/demo" / item["file"]).resolve()
+        report = load_view_report(path)
+        assert report["schema"] in (
+            "vpv.replay.v1", "vpv.pendulum_demo.v1",
+            "vpv.body_passport.v1",
+        )
+        if item["kind"] == "replay":
+            playback = PlaybackData(report)
+            assert playback.auto
+            assert report["replay"]["mode"] == "auto"
+            assert report["passport"]["body_id"] == "A"
+            assert report["passport"]["source_file"] == "passport.json"
+            assert "λ =" in passport_summary_lines(report["passport"])
+            assert len(playback.windows) >= 1
+            assert playback.timeline is not None
+            assert len(playback.timeline.t) > 1
+            first = report["windows"][0]["start_s"]
+            frame = playback.frame_at(first, 0)
+            assert np.all(np.isfinite(frame.ratios))
+            assert np.all(np.asarray(frame.ratios) > 0.0)
+        elif item["kind"] == "pendulum":
+            data = PendulumData(report)
+            assert len(data.t) > 100
+            assert np.all(np.isfinite(data.model))
+            assert "Паспорт тела" in pendulum_summary_lines(report)
+            assert "λ_оси" in pendulum_summary_lines(report)
+            assert report["moment"]["I_C_kg_m2"] > 0.0
+            assert report["dynamic_arm"]["d_perp_m"] > 0.1
+        else:
+            assert report["body_id"] == "A"
+            text = passport_summary_lines(report)
+            assert "λ =" in text and "Маятники:" in text
+
+    # --view dispatches по схеме, не открывая реальные Tk-окна.
+    from tensor_toss.ui import playback as playback_ui
+    from tensor_toss.ui import report_view
+    opened = []
+    originals = (
+        playback_ui.run_playback,
+        report_view.run_passport_viewer,
+        report_view.run_pendulum_viewer,
+    )
+    playback_ui.run_playback = opened.append
+    report_view.run_passport_viewer = opened.append
+    report_view.run_pendulum_viewer = opened.append
+    try:
+        for rel in (
+            "reports/A/demo/series_5_throw_501.json",
+            "reports/A/demo/pendulum_161mm.json",
+            "reports/A/passport/passport.json",
+        ):
+            assert live.main(["--view", str(root / rel)]) == 0
+        assert [item["schema"] for item in opened] == [
+            "vpv.replay.v1", "vpv.pendulum_demo.v1",
+            "vpv.body_passport.v1",
+        ]
+    finally:
+        (
+            playback_ui.run_playback,
+            report_view.run_passport_viewer,
+            report_view.run_pendulum_viewer,
+        ) = originals
+
+
 if __name__ == "__main__":
     tests = [
         test_protocol_mask,
@@ -1367,6 +1462,7 @@ if __name__ == "__main__":
         test_flash_record_cli,
         test_window_report_export,
         test_replay_report_export,
+        test_demo_artifacts_and_views,
     ]
     for test in tests:
         test()

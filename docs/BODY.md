@@ -33,7 +33,7 @@ body/
 ├── __init__.py              публичный фасад `from body import ...`
 ├── core/
 │   ├── constants.py         STANDARD_GRAVITY
-│   ├── tensor.py            I: главные оси, поворот, Штейнер, бокс/эллипсоид
+│   ├── tensor.py            I: главные оси, поворот, Штейнер, бокс/эллипсоид, эллипсоид инерции
 │   ├── kinematics.py        skew, Wahba, интегрирование ориентации
 │   ├── numeric.py           общие runs/odd_window/rms и параметры Савицкого–Голея
 │   ├── model.py             Body, SensorArray
@@ -101,7 +101,7 @@ from body import (
 | Колебания | `fit_oscillation`, `axis_from_gyro`, `physical_pendulum`, `Oscillation`, `AxisMoment` | ось, частота, момент маятника |
 | Масштаб | `scale_inertia`, `pendulum_scale`, `trifilar_moment`, `torsion_constant`, `torsion_moment` | абсолютный `I_C` |
 | Сегментация | `search_flight`, `search_oscillation`, конфиги | окна опытов |
-| Авто-реплей | `detect_flights`, `DetectConfig`, `prepare_motion`, `trajectory_window`, `integrate_motion`, `track_flight_inertia`, `box_sides_from_ratios`, `box_sides_from_axis_moments`, `apply_acc_calibration` | окна полёта, опоры, траектория ЦМ, приближённое движение вне окон, скользящая форма и пропорциональный бокс |
+| Авто-реплей | `detect_flights`, `DetectConfig`, `prepare_motion`, `trajectory_window`, `integrate_motion`, `track_flight_inertia`, `box_sides_from_ratios`, `box_sides_from_axis_moments`, `inertia_ellipsoid_semiaxes`, `apply_acc_calibration` | окна полёта, опоры, траектория ЦМ, приближённое движение вне окон, скользящая форма, эллипсоид инерции и пропорциональный бокс |
 | Кадры реплея | `replay_frames`, `replay_timeline`, `window_orientation`, `ReplayFrames`, `ReplayTimeline` | выборка и интерполяция кадров окна, полная дорожка записи с приближёнными промежутками |
 | Кампания | `Campaign`, `PendulumRecord` | накопление и пересчёт |
 | Отчёт | `build_report`, `format_markdown`, `jsonable` | `summary.json/.md` |
@@ -349,9 +349,10 @@ stateDiagram-v2
 | Модуль/функция | Что делает |
 |---|---|
 | `experiment/windows.py` · `detect_flights` | ищет окна покоя/квазипокоя, сканирует качество формы скользящей ковариацией, по первому датчику устойчиво оценивает `rho0` с триммингом, выделяет участки с $\lvert a_0-M\rho_0\rvert<0.55g$, уточняет окна общим `fit_flights` и помечает несовместимые `included=false` |
-| `identification/tracking.py` · `track_flight_inertia` | в скользящем окне (по умолчанию ~0.2 с, параметр `window_s` / `--inertia-window`) решает $(C(t)+\lambda I)c=\lambda c_{ref}$, $\lambda=w\operatorname{tr}C/6$, $w=0.05$; для бокса берутся диагональные моменты $I_{xx},I_{yy},I_{zz}$ в фиксированных осях B (S0), проецируются в допустимую область $I_{\max}\le 0.92(I_1+I_2)$ с сохранением порядка осей; бокс вращается по датчикам, собственные векторы тензора для ориентации не используются |
+| `identification/tracking.py` · `track_flight_inertia` | в скользящем окне (по умолчанию ~0.2 с, параметр `window_s` / `--inertia-window`) решает $(C(t)+\lambda I)c=\lambda c_{ref}$, $\lambda=w\operatorname{tr}C/6$, $w=0.05$; для бокса берутся диагональные моменты $I_{xx},I_{yy},I_{zz}$ в фиксированных осях B (S0), проецируются в допустимую область $I_{\max}\le 0.92(I_1+I_2)$ с сохранением порядка осей; бокс вращается по датчикам, собственные векторы тензора для ориентации не используются; скользящий эллипсоид инерции в плеере строится из тех же отношений `ratios` по полуосям $1/\sqrt{I_{ii}}$ в осях B |
 | `box_sides_from_axis_moments` | стороны бокса вдоль фиксированных осей B: $a_i\propto\sqrt{6(I_j+I_k-I_i)}$, нормировка $abc=1$; порядок осей сохраняется |
 | `box_sides_from_ratios` | тот же расчёт для отсортированных главных моментов (диагностика/совместимость): $a_i\propto\sqrt{6(I_j+I_k-I_i)}$ с нормировкой $abc=1$; вырожденная/отрицательная оценка даёт изотропный бокс или проекцию к опорной форме |
+| `inertia_ellipsoid_semiaxes` | геометрические полуоси эллипсоида инерции $x^T I x=1$: $1/\sqrt{I_i}$ (в отличие от `equivalent_ellipsoid` однородного тела); требует положительных моментов |
 | `identification/motion.py` · `prepare_motion` | приводит `gyro`/`acc` всех датчиков в B, считает $a_{ext}$ как среднее $a_i-M(\omega)\rho_i$ (Савицкий–Голей $\dot\omega$, 0.04 с), интегрирует относительную ориентацию |
 | `trajectory_window` | выбирает последнюю опору перед окном: строгий покой или квазипокой ($\lvert a_{ext}\rvert\approx g$, малое $\lvert\omega\rvert$); привязывает ориентацию к $+z$ по $a_{ext}$ в опоре и интегрирует $R a_{ext}-g e_z$ методом трапеций от $v=0$; при отсутствии опоры `anchor_kind="none"` и траектория условна |
 | `integrate_motion` | интегрирует мировое ускорение ЦМ методом трапеций; заданные начальные/конечные позиция и скорость выполняются гладкой полиномиальной поправкой (при только конечной опоре — интегрирование назад). Используется для приближённого движения вне окон броска: gyro-ориентация + акселерометр + удержание на найденном покое. |
@@ -412,7 +413,7 @@ PYTHONPATH=. python3 body/examples/from_csv.py capture.csv
 
 | Тест | Что проверяет |
 |---|---|
-| `test_tensor_algebra` | Штейнер, главные оси, поворот, `SensorArray`, эквивалентный бокс/эллипсоид, радиусы инерции |
+| `test_tensor_algebra` | Штейнер, главные оси, поворот, `SensorArray`, эквивалентный бокс/эллипсоид, полуоси эллипсоида инерции, радиусы инерции |
 | `test_flight_fit` | форма `I`, ЦМ, `p_i`, автооценка `C_i`, общее ускорение, вырожденный спин |
 | `test_scale_methods` | фит колебаний, ось, маятник, трифиляр, крутильный эталон, `scale_inertia`, `pendulum_scale` по 4+ осям |
 | `test_csv_and_full_passport` | CSV → `Flight` → форма → масштаб → бокс |
@@ -420,7 +421,7 @@ PYTHONPATH=. python3 body/examples/from_csv.py capture.csv
 | `test_campaign_and_report` | накопление с физическими id, форма, масштаб, `summary.md` |
 | `test_two_sensor_campaign_and_axis_frame` | два датчика; отказ третьего между бросками (пересечение 3→2), ЦМ/`p_1`, ось маятника из S1 переводится в `B` через $C_1$ |
 | `test_host_csv_writer_roundtrip` | запись/чтение длинного CSV |
-| `test_auto_detect_track_trajectory` | синтетическая запись покой→толчок→полёт→покой: автоокно и опоры, форма/ЦМ/`p_1`, траектория от покоя, скользящий бокс единичного объёма в осях B, кадры окна и полная временная дорожка, настраиваемое окно формы, проекция некорректных моментов |
+| `test_auto_detect_track_trajectory` | синтетическая запись покой→толчок→полёт→покой: автоокно и опоры, форма/ЦМ/`p_1`, траектория от покоя, скользящий бокс единичного объёма в осях B, кадры окна и полная временная дорожка, настраиваемое окно формы, проекция некорректных моментов, эллипсоид инерции |
 
 ## Ограничения `body/`
 

@@ -10,7 +10,10 @@ from typing import NamedTuple
 
 import numpy as np
 
+from body import inertia_ellipsoid_semiaxes
+
 from ..model.math3d import Quat, Vec3
+from .passport_view import passport_summary_lines
 from .viewer3d import (
     CUBE_FACES,
     SENSOR_VERTS,
@@ -91,6 +94,15 @@ def _pct(value) -> str:
 
 def _fmt_vec(values, digits: int = 4) -> str:
     return "(" + ", ".join(_fmt(x, digits) for x in values) + ")"
+
+
+def ellipsoid_semi_axes(
+    moments,
+    radius: float = _ELLIPSOID_RADIUS,
+) -> np.ndarray:
+    """Полуоси эллипсоида инерции, нормированные на максимум `radius`."""
+    semi = inertia_ellipsoid_semiaxes(moments)
+    return semi / max(float(np.max(semi)), 1e-30) * float(radius)
 
 
 class Frame(NamedTuple):
@@ -302,6 +314,10 @@ class PlaybackViewer(tk.Frame):
             "world": True, "labels": True, "ellipsoid": True,
             "principal": True, "sensor_axes": True,
         }
+        if self.auto:
+            # В автореплее по умолчанию показываем скользящий эллипсоид I(t),
+            # а пропорциональный бокс остаётся доступным переключателем.
+            self.show["box"] = False
         self._build_ui()
         self._bind_keys()
         self.after(33, self._tick)
@@ -401,9 +417,10 @@ class PlaybackViewer(tk.Frame):
         toggles.pack(side=tk.TOP, fill=tk.X)
         items = (
             (
-                ("path", "Траектория"), ("box", "Бокс I(t)"),
-                ("sensors", "Датчики"), ("vectors", "Векторы ω/L"),
-                ("world", "Сетка и оси"), ("labels", "Подписи"),
+                ("path", "Траектория"), ("ellipsoid", "Эллипсоид I(t)"),
+                ("box", "Бокс I(t)"), ("sensors", "Датчики"),
+                ("vectors", "Векторы ω/L"), ("world", "Сетка и оси"),
+                ("labels", "Подписи"),
             )
             if self.auto else (
                 ("ellipsoid", "Эллипсоид"), ("principal", "Главные оси"),
@@ -414,7 +431,7 @@ class PlaybackViewer(tk.Frame):
         )
         self.toggle_vars: dict[str, tk.BooleanVar] = {}
         for key, label in items:
-            var = tk.BooleanVar(value=True)
+            var = tk.BooleanVar(value=bool(self.show.get(key, True)))
             self.toggle_vars[key] = var
             tk.Checkbutton(
                 toggles, text=label, variable=var,
@@ -423,7 +440,7 @@ class PlaybackViewer(tk.Frame):
                 font=("Helvetica", 9),
             ).pack(side=tk.LEFT, padx=(0, 10))
 
-        side = tk.Frame(main, bg=_PANEL, width=380, padx=10, pady=8)
+        side = tk.Frame(main, bg=_PANEL, width=440, padx=10, pady=8)
         side.pack(side=tk.RIGHT, fill=tk.Y)
         side.pack_propagate(False)
         tk.Label(side, text="Окна бросков", bg=_PANEL, fg=_MUTED,
@@ -460,11 +477,20 @@ class PlaybackViewer(tk.Frame):
         self.hud_var = tk.StringVar()
         tk.Label(summary_head, textvariable=self.hud_var, bg=_PANEL,
                  fg=_MUTED, font=("Helvetica", 9)).pack(side=tk.RIGHT)
+        summary_body = tk.Frame(side, bg=_PANEL)
+        summary_body.pack(fill=tk.BOTH, expand=True, pady=(3, 0))
         self.summary_text = tk.Text(
-            side, wrap=tk.WORD, bg=_PANEL2, fg=_FG, relief=tk.FLAT,
+            summary_body, wrap=tk.WORD, bg=_PANEL2, fg=_FG, relief=tk.FLAT,
             padx=8, pady=6, font=("TkFixedFont", 8),
         )
-        self.summary_text.pack(fill=tk.BOTH, expand=True, pady=(3, 0))
+        summary_scroll = tk.Scrollbar(
+            summary_body, command=self.summary_text.yview,
+            bg="#1a2834", troughcolor=_BG, activebackground=_TEAL,
+            highlightthickness=0, bd=0,
+        )
+        self.summary_text.configure(yscrollcommand=summary_scroll.set)
+        summary_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.summary_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.summary_text.insert(tk.END, self._summary_text())
         self.summary_text.configure(state=tk.DISABLED)
 
@@ -543,8 +569,10 @@ class PlaybackViewer(tk.Frame):
         if self.auto:
             lines += [
                 "",
-                "Бокс ориентирован по осям B (S0), вращается вместе с телом; "
-                "показаны диагональные моменты I_B, объём единичный.",
+                "Эллипсоид I(t) строится по диагональным моментам I_B(t) "
+                "в фиксированных осях B (S0): полуоси ∝ 1/√I_ii, вращается "
+                "вместе с телом; бокс единичного объёма доступен "
+                "переключателем.",
             ]
         else:
             lines += [
@@ -552,6 +580,9 @@ class PlaybackViewer(tk.Frame):
                 "Свободный полёт даёт форму I/tr(I); эллипсоид показан "
                 "в условном масштабе.",
             ]
+        passport = self.report.get("passport")
+        if isinstance(passport, dict):
+            lines += ["", passport_summary_lines(passport)]
         return "\n".join(lines)
 
     def _selected_text(self, active_wi: int) -> str:
@@ -757,6 +788,8 @@ class PlaybackViewer(tk.Frame):
                 self._draw_trajectory(project, frame)
             if self.show["box"]:
                 self._draw_auto_box(project, frame)
+            if self.show["ellipsoid"]:
+                self._draw_auto_ellipsoid(project, frame)
             if self.show["sensors"]:
                 self._draw_sensors(project, frame, axes=False)
             if self.show["vectors"]:
@@ -910,27 +943,47 @@ class PlaybackViewer(tk.Frame):
                     font=("Helvetica", 10, "bold"),
                 )
 
+    def _draw_auto_ellipsoid(self, project, frame: Frame) -> None:
+        # Скользящая форма I(t) в осях B: диагональные моменты трека
+        # (ratios) задают полуоси, ориентация совпадает с осями B тела.
+        semi = ellipsoid_semi_axes(frame.ratios)
+        self._draw_ellipsoid_mesh(
+            project, frame.q, np.eye(3), semi, frame.position,
+        )
+
     def _draw_ellipsoid(self, project, q: Quat) -> None:
         body = self.data.body
-        axes = body.principal_axes
-        semi = 1.0 / np.sqrt(np.maximum(body.moments, 1e-12))
-        semi = semi / float(np.max(semi)) * _ELLIPSOID_RADIUS
-        to_world = lambda lat, lon: q.rotate(Vec3(*(
-            axes @ np.array([
+        semi = ellipsoid_semi_axes(body.moments)
+        self._draw_ellipsoid_mesh(
+            project, q, body.principal_axes, semi, _ZERO,
+        )
+
+    def _draw_ellipsoid_mesh(
+        self,
+        project,
+        q: Quat,
+        axes: np.ndarray,
+        semi: np.ndarray,
+        origin: Vec3,
+        color: str = "#7c94ff",
+    ) -> None:
+        def to_world(lat: float, lon: float) -> Vec3:
+            local = axes @ np.array([
                 semi[0] * math.cos(lat) * math.cos(lon),
                 semi[1] * math.cos(lat) * math.sin(lon),
                 semi[2] * math.sin(lat),
             ])
-        )))
+            return origin + q.rotate(Vec3(*local))
+
         for ilat in range(1, 4):
             lat = -math.pi / 2 + ilat * math.pi / 4
             pts = [to_world(lat, 2 * math.pi * k / 24) for k in range(25)]
-            self.canvas.polyline3(pts, "#7c94ff", 1.0)
+            self.canvas.polyline3(pts, color, 1.0)
         for ilon in range(8):
             lon = ilon * math.pi / 4
             pts = [to_world(-math.pi / 2 + math.pi * k / 12, lon)
                    for k in range(13)]
-            self.canvas.polyline3(pts, "#7c94ff", 1.0)
+            self.canvas.polyline3(pts, color, 1.0)
 
     def _draw_principal(self, project, q: Quat) -> None:
         body = self.data.body

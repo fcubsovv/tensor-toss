@@ -160,9 +160,9 @@ flowchart BT
 ├── host/tensor_toss/             приём и автоматизация
 │   ├── device/                   protocol, bmi160, timing, transport, link, session, offline
 │   ├── model/                    math3d, noise, calibration, rest, attitude
-│   ├── experiment/               controller, store, importer, reporting, window_report, replay_report
+│   ├── experiment/               controller, store, importer, reporting, window_report, replay_report, demo_report
 │   ├── io/csv.py                 длинный CSV
-│   ├── ui/                       gui, stream, frame_average, viewer3d (Canvas3D), playback (--view)
+│   ├── ui/                       gui, stream, frame_average, viewer3d (Canvas3D), playback, passport_view, pendulum_view, report_view (--view)
 │   ├── config.py                 host-дефолты
 │   ├── live.py                   CLI
 │   ├── __main__.py               python -m tensor_toss
@@ -177,7 +177,9 @@ flowchart BT
 │   ├── tests/test_body.py
 │   └── examples/                 demo.py, from_csv.py
 ├── measurements/                 исходные записи: A/ (2 броска + 2 маятника, series/ — 41 запись серий), reference/throw2.csv
-├── reports/                      A/passport/ (итоговый паспорт); сессии <YYYYMMDD_HHMMSS>/ создаются GUI/импортом и игнорируются git
+├── reports/                      A/passport/ (итоговый паспорт), A/demo/ (готовые JSON для demo.sh); сессии <YYYYMMDD_HHMMSS>/ создаются GUI/импортом и игнорируются git
+├── scripts/build_demo.py         сборка демо-артефактов reports/A/demo/
+├── demo.sh                       dialog-меню демонстрации (реплеи, маятники, паспорт)
 ├── templates/                    experiment_log.csv, passport_schema.json, window_config.json
 └── personal_tech/                личный PDF/TeX план
 ```
@@ -284,6 +286,7 @@ flowchart LR
 | `summary.json`, `summary.md` | `body/experiment/report.py` | человек, паспорт | [BODY.md](BODY.md) |
 | `passport.json`, `report.md`, `config.json` | `host/.../window_report.py` (`--analyze-windows`) | человек, Python-плеер `--view` | [HOST.md](HOST.md) |
 | `replay.json`, `report.md` | `host/.../replay_report.py` (`--replay`) | человек, Python-плеер `--view` | [HOST.md](HOST.md) |
+| `reports/A/demo/*.json`, `index.json` | `scripts/build_demo.py` + `host/.../demo_report.py` | `demo.sh`, `--view` (3D-реплеи, 2D-маятники, паспорт) | [HOST.md](HOST.md) |
 | `templates/passport_schema.json` | шаблон | ручное заполнение | [DATA.md](DATA.md) |
 
 ## Что и как проверяется
@@ -291,7 +294,7 @@ flowchart LR
 | Команда | Что покрывает |
 |---|---|
 | `PYTHONPATH=. python3 body/tests/test_body.py` | алгебра `I`, Штейнер, форма `I`, ЦМ/`p_i`/`C_i`, общее ускорение, масштаб, трифиляр, крутильный эталон, 4+ оси маятника, сегментация, кампания, отчёт, CSV, два датчика и отказ третьего (пересечение окон, ось маятника в S1), автопоиск/трекинг/траектория/кадры реплея |
-| `PYTHONPATH=host:. python3 host/tests/test_host.py` | маска активных датчиков, `SensorClock` и выбросы, защита `dt`, фильтр `seq`, декодирование FIFO, полный GUI-сценарий на 2 датчиках, пропавший третий датчик и `sensor_lost`, предупреждение калибровки, импорт `.bin`, загрузка `FILE_DUMP`, CLI `--flash-record` (авто-стоп, повторная запись, Ctrl-C) и `--flash-remove`, офлайн-отчёт `passport.json` по окнам, авто-реплей `--replay`, паспорт и Python-плеер `--view` |
+| `PYTHONPATH=host:. python3 host/tests/test_host.py` | маска активных датчиков, `SensorClock` и выбросы, защита `dt`, фильтр `seq`, декодирование FIFO, полный GUI-сценарий на 2 датчиках, пропавший третий датчик и `sensor_lost`, предупреждение калибровки, импорт `.bin`, загрузка `FILE_DUMP`, CLI `--flash-record` (авто-стоп, повторная запись, Ctrl-C) и `--flash-remove`, офлайн-отчёт `passport.json` по окнам, авто-реплей `--replay` с встроенным паспортом, демо-JSON/маятники/паспорт и диспетчер `--view` |
 | `PYTHONPATH=. python3 body/examples/demo.py` | синтетический полёт → форма → абсолютный паспорт |
 | `cd tensor-toss && pio run -e esp32dev` | сборка прошивки |
 

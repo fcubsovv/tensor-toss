@@ -29,6 +29,7 @@ from body import (
     fit_flights,
     fit_oscillation,
     format_markdown,
+    inertia_ellipsoid_semiaxes,
     integrate_motion,
     load_host_csv,
     pendulum_scale,
@@ -98,6 +99,17 @@ def test_tensor_algebra():
     assert np.allclose([box["a"], box["b"], box["c"]], [a, b, c])
     ell = equivalent_ellipsoid(mass, box_I)
     assert ell["a"] > ell["b"] > ell["c"] > 0
+    assert np.allclose(
+        inertia_ellipsoid_semiaxes([1.0, 4.0, 16.0]),
+        [1.0, 0.5, 0.25],
+    )
+    for bad in ([1.0, 0.0, 1.0], [1.0, -1.0, 1.0], [1.0, np.nan, 1.0]):
+        try:
+            inertia_ellipsoid_semiaxes(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("inertia ellipsoid needs positive moments")
     assert np.allclose(radii_of_gyration(mass, box_I),
                        np.sqrt(box_I / mass))
     try:

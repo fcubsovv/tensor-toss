@@ -333,6 +333,21 @@ reports/<body_id>/<YYYYMMDD_HHMMSS>/
 > маятника и формы. Если расчёт не удался, поля `shape_error`/`absolute_error`
 > содержат текст ошибки, а соответствующий объект равен `null`.
 
+### Офлайн-отчёты и демо-JSON
+
+- `vpv.window_analysis.v1` (`passport.json` из `--analyze-windows`) и
+  `vpv.replay.v1` (`replay.json` из `--replay`) содержат блок `replay` для
+  3D-плеера `--view`; при передаче `--passport` в `replay.json` также
+  копируется `passport` — исходный паспорт плюс вычисленные
+  `principal_moments_trace1`, `absolute_scale_factor_kg_m2`,
+  `absolute_principal_moments_kg_m2`.
+- `vpv.body_passport.v1` (`reports/A/passport/passport.json`) открывается
+  `--view` как текстовое окно результатов паспорта.
+- `vpv.pendulum_demo.v1` (`reports/A/demo/pendulum_*.json`) содержит
+  `plot` (`t_s`, `measured_rad_s`, `model_rad_s`, огибающие), `fit`,
+  `dynamic_arm`, `moment`, встроенный `passport` и `source` для 2D-графика
+  маятника в `--view`.
+
 ## Шаблоны
 
 | Файл | Назначение | Статус |

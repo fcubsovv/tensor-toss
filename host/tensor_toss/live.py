@@ -434,11 +434,11 @@ def _run_replay(args) -> int:
 
 
 def _run_view(args) -> int:
-    from .ui.playback import load_playback_report, run_playback
+    from .ui.report_view import load_view_report, run_report_viewer
 
     try:
-        report = load_playback_report(args.view)
-        run_playback(report)
+        report = load_view_report(args.view)
+        run_report_viewer(report)
     except (OSError, ValueError, RuntimeError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

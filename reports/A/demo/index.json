@@ -1,0 +1,76 @@
+{
+  "schema": "vpv.demo_index.v1",
+  "title": "VPV · демонстрация экспериментальных результатов",
+  "items": [
+    {
+      "tag": "t1",
+      "kind": "replay",
+      "title": "T1 · throw_001.bin — весь поток, автоокна",
+      "description": "T1 целиком (30 с): авто-поиск окон и общая форма",
+      "file": "throw_001.json"
+    },
+    {
+      "tag": "t2",
+      "kind": "replay",
+      "title": "T2 · throw_002.bin — весь поток, автоокна",
+      "description": "T2 целиком (30 с): авто-поиск окон и общая форма",
+      "file": "throw_002.json"
+    },
+    {
+      "tag": "s1",
+      "kind": "replay",
+      "title": "Серия 1 (93 г) · throw_115.bin",
+      "description": "Серия 1, пустой контейнер 93 г",
+      "file": "series_1_throw_115.json"
+    },
+    {
+      "tag": "s2",
+      "kind": "replay",
+      "title": "Серия 2 (123 г) · throw_202.bin",
+      "description": "Серия 2, +30 г бобов (123 г)",
+      "file": "series_2_throw_202.json"
+    },
+    {
+      "tag": "s3",
+      "kind": "replay",
+      "title": "Серия 3 (213 г) · throw_305.bin",
+      "description": "Серия 3, +120 г (213 г)",
+      "file": "series_3_throw_305.json"
+    },
+    {
+      "tag": "s4",
+      "kind": "replay",
+      "title": "Серия 4 (303 г) · throw_404.bin",
+      "description": "Серия 4, +210 г (303 г)",
+      "file": "series_4_throw_404.json"
+    },
+    {
+      "tag": "s5",
+      "kind": "replay",
+      "title": "Серия 5 (446 г) · throw_501.bin",
+      "description": "Серия 5, +353 г риса/бобов (446 г), самая воспроизводимая",
+      "file": "series_5_throw_501.json"
+    },
+    {
+      "tag": "p1",
+      "kind": "pendulum",
+      "title": "Маятник 1 · pendulum_161mm",
+      "description": "Маятник 1: график ω(t), d, I_C, λ",
+      "file": "pendulum_161mm.json"
+    },
+    {
+      "tag": "p2",
+      "kind": "pendulum",
+      "title": "Маятник 2 · pendulum_2_160mm",
+      "description": "Маятник 2: график ω(t), d, I_C, λ",
+      "file": "pendulum_2_160mm.json"
+    },
+    {
+      "tag": "passport",
+      "kind": "passport",
+      "title": "Паспорт тела A — итоговые результаты",
+      "description": "Масса, форма и абсолютный тензор, маятники, валидация",
+      "file": "../passport/passport.json"
+    }
+  ]
+}

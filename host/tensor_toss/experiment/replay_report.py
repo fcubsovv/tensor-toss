@@ -38,6 +38,7 @@ from .reporting import (
     MAX_REPLAY_FRAMES,
     body_report_payload,
     fmt_vec,
+    passport_summary_payload,
     round_rows,
     round_values,
     source_payload,
@@ -133,6 +134,7 @@ def _load_passport(path: str | Path | None) -> dict[str, Any] | None:
         "positions": positions,
         "cm": cm,
         "box_scale_m": box_scale,
+        "raw": data,
     }
 
 
@@ -359,10 +361,12 @@ def build_replay_report(
         }
 
     limitations = [
-        "Свободный полёт даёт только форму I/tr(I): пропорциональный бокс "
-        "ориентирован по фиксированным осям B (S0), строится по диагонали "
-        "I_xx, I_yy, I_zz в B (внедиагональные компоненты не отображаются), "
-        "нормирован на единичный объём и не является абсолютными габаритами.",
+        "Свободный полёт даёт только форму I/tr(I): скользящий эллипсоид I(t) "
+        "и пропорциональный бокс строятся в фиксированных осях B (S0) по "
+        "диагонали I_xx, I_yy, I_zz в B (внедиагональные компоненты не "
+        "отображаются); полуоси эллипсоида ∝ 1/√I_ii, бокс нормирован на "
+        "единичный объём. Это условная диагностика формы, а не абсолютные "
+        "габариты тела.",
         "Траектория — интеграл собственного ускорения от последнего покоя "
         "или квазипокоя с v=0; при anchor_kind='none' начальная скорость "
         "неизвестна и траектория условна.",
@@ -448,6 +452,10 @@ def build_replay_report(
     }
     report = jsonable(report)
     report["replay"] = replay
+    if profile is not None:
+        report["passport"] = passport_summary_payload(
+            profile["raw"], source=profile["source"],
+        )
     payload = {"report": report, "replay": replay}
     return report, payload
 
@@ -524,12 +532,71 @@ def format_replay_report_markdown(report: dict) -> str:
         "`PYTHONPATH=host:. python3 -m tensor_toss --view replay.json`. "
         "Плеер анимирует всю запись по шкале времени; найденные окна бросков "
         "выделены на шкале и в списке, внутри окон используются точные "
-        "траектория и скользящая форма I(t), а вне окон тело и бокс "
-        "дорисовываются приближённо. Бокс ориентирован по фиксированным "
-        "осям B (датчика S0) и вращается вместе с корпусами датчиков. "
+        "траектория и скользящая форма I(t), а вне окон тело и форма "
+        "дорисовываются приближённо. По умолчанию вместо бокса показан "
+        "скользящий эллипсоид инерции I(t) по диагональным моментам в "
+        "фиксированных осях B (датчика S0); он вращается вместе с корпусами "
+        "датчиков, а пропорциональный бокс включается переключателем. "
         "Камера автоматически охватывает все траектории; ЛКМ вращает её, "
         "ПКМ / Shift+ЛКМ / средняя кнопка двигает параллельно экрану, "
         "колесо меняет масштаб, `R` или двойной клик сбрасывает вид.",
+    ]
+    passport = report.get("passport")
+    if isinstance(passport, dict):
+        lines += [
+            "",
+            "## Паспорт тела",
+            "",
+            f"- `{passport.get('body_id', '—')}` · "
+            f"{passport.get('name', '—')}; масса "
+            + (
+                f"{passport['mass_kg']:g} кг"
+                if passport.get("mass_kg") is not None else "—"
+            ),
+            f"- абсолютный масштаб: "
+            + (
+                f"{passport['absolute_scale_factor_kg_m2']:.6e} кг·м²"
+                if passport.get("absolute_scale_factor_kg_m2") is not None
+                else "—"
+            )
+            + (
+                f", погрешность {100 * passport['absolute_scale_rel_err']:.2f}%"
+                if passport.get("absolute_scale_rel_err") is not None
+                else ""
+            ),
+            "- абсолютные главные моменты, кг·м²: "
+            + (
+                fmt_vec(passport["absolute_principal_moments_kg_m2"], 6)
+                if passport.get("absolute_principal_moments_kg_m2") is not None
+                else "—"
+            ),
+            "- эквивалентный бокс, м: "
+            + (
+                ", ".join(
+                    f"{k}={float(v):.4f}"
+                    for k, v in passport["equivalent_box_m"].items()
+                )
+                if isinstance(passport.get("equivalent_box_m"), dict) else "—"
+            ),
+            "- эквивалентный эллипсоид (полуоси), м: "
+            + (
+                ", ".join(
+                    f"{k}={float(v):.4f}"
+                    for k, v in passport[
+                        "equivalent_ellipsoid_semi_axes_m"
+                    ].items()
+                )
+                if isinstance(
+                    passport.get("equivalent_ellipsoid_semi_axes_m"), dict
+                ) else "—"
+            ),
+        ]
+        if isinstance(passport.get("absolute_inertia_kg_m2"), list):
+            lines += ["- абсолютный тензор I_C, кг·м²:"] + [
+                "  " + "  ".join(f"{float(x):+.6e}" for x in row)
+                for row in passport["absolute_inertia_kg_m2"]
+            ]
+    lines += [
         "",
         "## Ограничения",
         "",
