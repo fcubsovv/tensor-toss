@@ -105,6 +105,48 @@ def ellipsoid_semi_axes(
     return semi / max(float(np.max(semi)), 1e-30) * float(radius)
 
 
+def trajectory_window_indices(
+    windows: list[dict],
+    t: float,
+) -> list[tuple[int, str]]:
+    """Окна траекторий для отрисовки: предыдущее, текущее и следующее.
+
+    Возвращает пары ``(индекс, роль)``, где роль — ``"prev"``,
+    ``"current"`` или ``"next"``. Вне окна текущего нет, показываются
+    ближайшие предыдущее и следующее.
+    """
+    active = -1
+    for i, w in enumerate(windows):
+        if (float(w["start_s"]) - 1e-9 <= float(t)
+                <= float(w["end_s"]) + 1e-9):
+            active = i
+            break
+    if active >= 0:
+        result: list[tuple[int, str]] = []
+        if active > 0:
+            result.append((active - 1, "prev"))
+        result.append((active, "current"))
+        if active + 1 < len(windows):
+            result.append((active + 1, "next"))
+        return result
+    prev = next_ = None
+    for i, w in enumerate(windows):
+        if float(w["end_s"]) <= float(t) + 1e-9:
+            if prev is None or (float(w["end_s"])
+                                > float(windows[prev]["end_s"])):
+                prev = i
+        if float(w["start_s"]) >= float(t) - 1e-9:
+            if next_ is None or (float(w["start_s"])
+                                 < float(windows[next_]["start_s"])):
+                next_ = i
+    result = []
+    if prev is not None:
+        result.append((prev, "prev"))
+    if next_ is not None:
+        result.append((next_, "next"))
+    return result
+
+
 class Frame(NamedTuple):
     q: Quat
     omega: Vec3
@@ -308,6 +350,8 @@ class PlaybackViewer(tk.Frame):
         self._syncing = False
         self._last_tick: float | None = None
         self._context_key: object = object()
+        self._after_id: str | None = None
+        self.follow = False
         self.view = self._compute_view()
         self.show = {
             "path": True, "box": True, "sensors": True, "vectors": True,
@@ -320,7 +364,8 @@ class PlaybackViewer(tk.Frame):
             self.show["box"] = False
         self._build_ui()
         self._bind_keys()
-        self.after(33, self._tick)
+        self.bind("<Destroy>", self._on_destroy)
+        self._after_id = self.after(33, self._tick)
 
     # ---- UI ---------------------------------------------------------------
     def _build_ui(self) -> None:
@@ -410,6 +455,16 @@ class PlaybackViewer(tk.Frame):
             command=self._on_loop, bg=_PANEL, fg=_MUTED,
             selectcolor=_BG, activebackground=_PANEL, activeforeground=_FG,
         ).pack(side=tk.LEFT, padx=4)
+        if self.auto:
+            self.follow_var = tk.BooleanVar(value=False)
+            tk.Checkbutton(
+                controls, text="за телом", variable=self.follow_var,
+                command=self._on_follow, bg=_PANEL, fg=_MUTED,
+                selectcolor=_BG, activebackground=_PANEL,
+                activeforeground=_FG,
+            ).pack(side=tk.LEFT, padx=4)
+        else:
+            self.follow_var = None
         tk.Button(controls, text="Сброс вида",
                   command=self.canvas.reset_view, **button_kw).pack(side=tk.LEFT)
 
@@ -435,8 +490,9 @@ class PlaybackViewer(tk.Frame):
             self.toggle_vars[key] = var
             tk.Checkbutton(
                 toggles, text=label, variable=var,
-                command=lambda: self._draw_scene(), bg=_BG, fg=_MUTED,
-                selectcolor=_BG, activebackground=_BG, activeforeground=_FG,
+                command=lambda k=key, v=var: self._on_toggle(k, v),
+                bg=_BG, fg=_MUTED, selectcolor=_BG,
+                activebackground=_BG, activeforeground=_FG,
                 font=("Helvetica", 9),
             ).pack(side=tk.LEFT, padx=(0, 10))
 
@@ -501,6 +557,9 @@ class PlaybackViewer(tk.Frame):
         top.bind("<Right>", lambda _e: (self._step_window(1), "break")[1])
         top.bind("<KeyPress-r>", lambda _e: self.canvas.reset_view())
         top.bind("<KeyPress-R>", lambda _e: self.canvas.reset_view())
+        if self.auto:
+            top.bind("<KeyPress-f>", lambda _e: (self._toggle_follow(), "break")[1])
+            top.bind("<KeyPress-F>", lambda _e: (self._toggle_follow(), "break")[1])
 
     # ---- данные и текст ----------------------------------------------------
     def _range(self) -> tuple[float, float]:
@@ -719,8 +778,46 @@ class PlaybackViewer(tk.Frame):
     def _on_loop(self) -> None:
         self.loop = bool(self.loop_var.get())
 
+    def _on_toggle(self, key: str, var: tk.BooleanVar) -> None:
+        self.show[key] = bool(var.get())
+        self._draw_scene()
+
+    def _on_follow(self) -> None:
+        self.follow = (
+            bool(self.follow_var.get())
+            if self.follow_var is not None else False
+        )
+        if self.follow and hasattr(self, "canvas"):
+            self.canvas.camera.pan = _ZERO
+        self._draw_scene()
+
+    def _toggle_follow(self) -> None:
+        if self.follow_var is None:
+            return
+        self.follow_var.set(not self.follow_var.get())
+        self._on_follow()
+
+    def _on_destroy(self, event) -> None:
+        if event.widget is not self:
+            return
+        if self._after_id is not None:
+            try:
+                self.after_cancel(self._after_id)
+            except tk.TclError:
+                pass
+            self._after_id = None
+        if hasattr(self, "canvas"):
+            try:
+                if self.canvas.winfo_exists():
+                    self.canvas.set_redraw(None)
+            except tk.TclError:
+                pass
+
     # ---- цикл воспроизведения ---------------------------------------------
     def _tick(self) -> None:
+        self._after_id = None
+        if not self.winfo_exists():
+            return
         now = time.monotonic()
         if self._last_tick is None:
             self._last_tick = now
@@ -737,7 +834,7 @@ class PlaybackViewer(tk.Frame):
                     self.t = end
                     self.playing = False
             self._refresh_ui()
-        self.after(33, self._tick)
+        self._after_id = self.after(33, self._tick)
 
     def _refresh_ui(self) -> None:
         frame = self.data.frame_at(self.t, self.wi)
@@ -778,9 +875,12 @@ class PlaybackViewer(tk.Frame):
     def _draw_scene(self) -> None:
         if not hasattr(self, "canvas"):
             return
-        self.canvas.set_view(self.view["center"], self.view["radius"])
-        project, width, height = self.canvas.begin_scene()
         frame = self.data.frame_at(self.t, self.wi)
+        center = self.view["center"]
+        if self.auto and self.follow:
+            center = frame.position
+        self.canvas.set_view(center, self.view["radius"])
+        project, width, height = self.canvas.begin_scene()
         if self.show["world"]:
             self._draw_world(project)
         if self.auto:
@@ -858,32 +958,37 @@ class PlaybackViewer(tk.Frame):
                 )
 
     def _draw_trajectory(self, project, frame: Frame) -> None:
-        for wi, (times, path) in enumerate(self.data.window_paths):
+        # В длинных записях окон много: рисуем только предыдущее, текущее
+        # и следующее, чтобы сцена не превращалась в клубок линий.
+        for wi, role in trajectory_window_indices(self.data.windows, self.t):
+            if wi < 0 or wi >= len(self.data.window_paths):
+                continue
+            times, path = self.data.window_paths[wi]
             if len(path) < 2:
                 continue
-            color = "#ff9f1c" if self.data.windows[wi].get("included") else "#e66b5b"
+            color = (
+                "#ff9f1c"
+                if self.data.windows[wi].get("included") else "#e66b5b"
+            )
             points = [Vec3(*p) for p in path]
             self.canvas.polyline3(points, color, 1.1, dash=(4, 4))
-        active = self.data.window_at(self.t)
-        if active < 0:
-            return
-        times, path = self.data.window_paths[active]
-        if len(path) < 2:
-            return
-        color = "#ff9f1c" if self.data.windows[active].get("included") else "#e66b5b"
-        mask = times <= self.t + 1e-9
-        pts = [Vec3(*p) for p in path[mask]]
-        if not pts or (times[mask][-1] < self.t - 1e-9
-                       if mask.any() else True):
-            pts.append(frame.position)
-        self.canvas.polyline3(pts, color, 2.4)
-        start = Vec3(*path[0])
-        self.canvas.point3(start, 3.2, color, "#081017")
-        if self.show["labels"]:
-            self.canvas.label3(
-                start, "старт", color, dx=7, dy=15,
-                font=("Helvetica", 8, "bold"),
-            )
+            if role != "current":
+                continue
+            mask = times <= self.t + 1e-9
+            pts = [Vec3(*p) for p in path[mask]]
+            if not pts or (
+                times[mask][-1] < self.t - 1e-9 if mask.any() else True
+            ):
+                pts.append(frame.position)
+            if len(pts) >= 2:
+                self.canvas.polyline3(pts, color, 2.4)
+            start = Vec3(*path[0])
+            self.canvas.point3(start, 3.2, color, "#081017")
+            if self.show["labels"]:
+                self.canvas.label3(
+                    start, "старт", color, dx=7, dy=15,
+                    font=("Helvetica", 8, "bold"),
+                )
 
     def _draw_auto_box(self, project, frame: Frame) -> None:
         sides = frame.box_sides

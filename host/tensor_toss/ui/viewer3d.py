@@ -79,7 +79,7 @@ class Camera:
         )
 
     def zoom_by(self, factor: float) -> None:
-        self.zoom = max(0.55, min(2.8, self.zoom * factor))
+        self.zoom = max(0.55, min(12.0, self.zoom * factor))
 
 
 class Canvas3D(tk.Canvas):

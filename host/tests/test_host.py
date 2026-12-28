@@ -39,8 +39,13 @@ from tensor_toss.experiment.window_report import (
 from tensor_toss.model.attitude import AttitudeEstimator
 from tensor_toss.ui.passport_view import passport_summary_lines
 from tensor_toss.ui.pendulum_view import PendulumData, pendulum_summary_lines
-from tensor_toss.ui.playback import PlaybackData, ellipsoid_semi_axes
+from tensor_toss.ui.playback import (
+    PlaybackData,
+    ellipsoid_semi_axes,
+    trajectory_window_indices,
+)
 from tensor_toss.ui.report_view import load_view_report
+from tensor_toss.ui.viewer3d import Camera
 
 
 class _DummyTransport(Transport):
@@ -1355,6 +1360,40 @@ def test_replay_report_export():
             raise AssertionError("invalid passport schema must fail")
 
 
+def test_playback_camera_and_trajectory_window():
+    camera = Camera(0.0, 0.0, 1.12)
+    for _ in range(200):
+        camera.zoom_by(1.2)
+    assert abs(camera.zoom - 12.0) < 1e-12
+    for _ in range(200):
+        camera.zoom_by(0.8)
+    assert abs(camera.zoom - 0.55) < 1e-12
+
+    windows = [
+        {"start_s": 0.0, "end_s": 1.0},
+        {"start_s": 1.5, "end_s": 2.5},
+        {"start_s": 3.0, "end_s": 4.0},
+    ]
+    assert trajectory_window_indices(windows, -0.5) == [(0, "next")]
+    assert trajectory_window_indices(windows, 0.5) == [
+        (0, "current"), (1, "next"),
+    ]
+    assert trajectory_window_indices(windows, 1.0) == [
+        (0, "current"), (1, "next"),
+    ]
+    assert trajectory_window_indices(windows, 1.25) == [
+        (0, "prev"), (1, "next"),
+    ]
+    assert trajectory_window_indices(windows, 2.0) == [
+        (0, "prev"), (1, "current"), (2, "next"),
+    ]
+    assert trajectory_window_indices(windows, 3.5) == [
+        (1, "prev"), (2, "current"),
+    ]
+    assert trajectory_window_indices(windows, 4.5) == [(2, "prev")]
+    assert trajectory_window_indices([], 0.0) == []
+
+
 def test_demo_artifacts_and_views():
     semi = ellipsoid_semi_axes([0.25, 1.0, 0.5], radius=0.08)
     assert abs(semi[0] - 0.08) < 1e-12
@@ -1462,6 +1501,7 @@ if __name__ == "__main__":
         test_flash_record_cli,
         test_window_report_export,
         test_replay_report_export,
+        test_playback_camera_and_trajectory_window,
         test_demo_artifacts_and_views,
     ]
     for test in tests:
